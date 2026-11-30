@@ -36,6 +36,7 @@ pub mod key;
 #[cfg(feature = "local")]
 pub mod local;
 pub mod pep;
+mod permit_cache;
 pub mod records;
 
 pub use config::{Mode, PepConfig};

@@ -18,6 +18,10 @@ pub const DEFAULT_HEARTBEAT_INTERVAL_MS: u64 = 30_000;
 pub const DEFAULT_TIMEOUT_MS: u64 = 10_000;
 /// The longest a cached Permit may live (`central`).
 pub const MAX_PERMIT_CACHE_MS: u64 = 60_000;
+/// The default, and the range, of `permitCacheMaxEntries`: the most
+/// Permits the `central` cache holds before the least recently used goes.
+pub const DEFAULT_PERMIT_CACHE_MAX_ENTRIES: usize = 10_000;
+pub const MAX_PERMIT_CACHE_MAX_ENTRIES: usize = 1_000_000;
 
 /// Who decides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +65,9 @@ pub struct PepConfig {
     /// `central` only: how long a Permit is reused for one (subject, action,
     /// resource). 0, the default, is off.
     pub permit_cache_ms: u64,
+    /// `central` only: the most Permits the cache holds (1 to 1,000,000).
+    /// Past it the least recently used is evicted.
+    pub permit_cache_max_entries: usize,
     /// The host library has a signal stream and hands over
     /// `pep-policies-changed` events. Without one, `local` polls at
     /// `poll_interval_ms`.
@@ -88,6 +95,7 @@ impl PepConfig {
             heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
             decision_records: true,
             permit_cache_ms: 0,
+            permit_cache_max_entries: DEFAULT_PERMIT_CACHE_MAX_ENTRIES,
             signals: false,
             supported_obligations: Vec::new(),
             tls_ca: String::new(),
@@ -105,7 +113,7 @@ impl PepConfig {
         };
         const KNOWN: &[&str] = &[
             "name", "mode", "assertionKey", "clientId", "pdpUrl", "application", "pollIntervalMs", "fallbackPollMs",
-            "heartbeatIntervalMs", "decisionRecords", "permitCacheMs", "signals", "supportedObligations", "tlsCa", "timeoutMs",
+            "heartbeatIntervalMs", "decisionRecords", "permitCacheMs", "permitCacheMaxEntries", "signals", "supportedObligations", "tlsCa", "timeoutMs",
         ];
         if let Some(unknown) = map.keys().find(|k| !KNOWN.contains(&k.as_str())) {
             return Err(PepError::new("config", format!("pep.{unknown} is not a setting")));
@@ -158,6 +166,7 @@ impl PepConfig {
             heartbeat_interval_ms: number("heartbeatIntervalMs", DEFAULT_HEARTBEAT_INTERVAL_MS)?,
             decision_records: flag("decisionRecords", true)?,
             permit_cache_ms: number("permitCacheMs", 0)?,
+            permit_cache_max_entries: usize::try_from(number("permitCacheMaxEntries", DEFAULT_PERMIT_CACHE_MAX_ENTRIES as u64)?).unwrap_or(usize::MAX),
             signals: flag("signals", false)?,
             supported_obligations,
             tls_ca: text("tlsCa", "")?,
@@ -201,6 +210,9 @@ impl PepConfig {
         }
         if self.permit_cache_ms > MAX_PERMIT_CACHE_MS {
             return bad(format!("pep.permitCacheMs must be at most {MAX_PERMIT_CACHE_MS}"));
+        }
+        if !(1..=MAX_PERMIT_CACHE_MAX_ENTRIES).contains(&self.permit_cache_max_entries) {
+            return bad(format!("pep.permitCacheMaxEntries must be from 1 to {MAX_PERMIT_CACHE_MAX_ENTRIES}"));
         }
         if self.permit_cache_ms > 0 && self.mode == Mode::Local {
             return bad("pep.permitCacheMs is for central mode; a local PEP decides in process".into());
@@ -262,6 +274,13 @@ mod tests {
         assert!(base(json!({"pdpUrl": "ftp://x"})).is_err());
         assert!(base(json!({"pollIntervalMs": 10})).is_err());
         assert!(base(json!({"permitCacheMs": 120000})).is_err());
+        assert!(base(json!({"permitCacheMaxEntries": 0})).is_err());
+        assert!(base(json!({"permitCacheMaxEntries": 1_000_001})).is_err());
+        assert!(base(json!({"permitCacheMaxEntries": -1})).is_err());
+        assert!(base(json!({"permitCacheMaxEntries": "10"})).is_err());
+        assert_eq!(base(json!({"permitCacheMaxEntries": 1})).unwrap().permit_cache_max_entries, 1);
+        assert_eq!(base(json!({"permitCacheMaxEntries": 1_000_000})).unwrap().permit_cache_max_entries, 1_000_000);
+        assert_eq!(base(json!({})).unwrap().permit_cache_max_entries, DEFAULT_PERMIT_CACHE_MAX_ENTRIES);
         assert!(base(json!({"application": ""})).is_err());
         assert_eq!(PepConfig::from_json(&json!({"name": "p", "assertionKey": "k", "mode": "central"}), "https://sts.example", "a").unwrap().realm(), "");
     }

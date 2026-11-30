@@ -16,7 +16,7 @@
 //!   - the key file, read again when it changes
 //! - **`decide`** never fails: a decision it can't make is `Unavailable`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
@@ -30,6 +30,7 @@ use crate::decision::{advice_from, evaluation_body, obligation_from, Access, Dec
 use crate::error::PepError;
 use crate::http::{Body, Client};
 use crate::key::random_id;
+use crate::permit_cache::PermitCache;
 use crate::records::Records;
 
 /// The PEP protocol version this crate speaks, sent on registration and
@@ -204,7 +205,18 @@ pub(crate) struct Inner {
     event_stream: Mutex<EventStream>,
     wake: Mutex<Wake>,
     signal: Condvar,
-    permits: Mutex<HashMap<String, (Instant, Decision)>>,
+    /// `central`: the Permit cache, a bounded LRU (`permitCacheMaxEntries`)
+    /// whose entries live `permitCacheMs`.
+    permits: Mutex<PermitCache>,
+    /// Bumped, under the `permits` lock, every time the cache is cleared
+    /// (an event, a failed call). A decide reads it before it asks the
+    /// service and caches the answer only if it is unchanged, so a Permit
+    /// answered under the old policy is never cached after the clear.
+    permit_epoch: AtomicU64,
+    /// Held across a whole pull, so two pulls (the background one and
+    /// `pull_now`) never run at once and the slower cannot install an older
+    /// set over the newer one.
+    pull_gate: Mutex<()>,
     /// `central`: set when a call to the service fails (an evaluation that
     /// could not be made or answered, or a failed heartbeat), cleared by the
     /// next evaluation the service answers. While set, no cached Permit is
@@ -229,7 +241,13 @@ pub(crate) struct Inner {
 /// The embedded PEP.
 pub struct Pep {
     inner: Arc<Inner>,
+    /// The worker's handle. Locked only briefly, so `status` never waits
+    /// for `start`'s network calls.
     worker: Mutex<Option<JoinHandle<()>>>,
+    /// Held for the whole of `start` and of `stop`, so the two never
+    /// interleave: a stop sets the flag and joins the worker it took before
+    /// a start may reset the flag and spawn another.
+    lifecycle: Mutex<()>,
 }
 
 /// Runs one decision, turning a panic into `Unavailable` (and telling
@@ -268,7 +286,9 @@ impl Pep {
                 event_stream: Mutex::new(event_stream),
                 wake: Mutex::new(Wake::default()),
                 signal: Condvar::new(),
-                permits: Mutex::new(HashMap::new()),
+                permits: Mutex::new(PermitCache::new(config.permit_cache_max_entries, Duration::from_millis(config.permit_cache_ms))),
+                permit_epoch: AtomicU64::new(0),
+                pull_gate: Mutex::new(()),
                 service_failing: AtomicBool::new(false),
                 subject_roots: RwLock::new((String::new(), Arc::new(HashSet::new()))),
                 identity: RwLock::new(String::new()),
@@ -276,6 +296,7 @@ impl Pep {
                 config,
             }),
             worker: Mutex::new(None),
+            lifecycle: Mutex::new(()),
         })
     }
 
@@ -303,8 +324,8 @@ impl Pep {
     /// service gives a PEP that can decide at once; an unreachable one is
     /// retried in the background, and decisions are `Unavailable` until then.
     pub fn start(&self) -> Result<(), PepError> {
-        let mut worker = self.worker.lock().unwrap_or_else(|e| e.into_inner());
-        if worker.is_some() {
+        let _lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        if self.worker.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
             return Ok(());
         }
         self.inner.wake.lock().unwrap_or_else(|e| e.into_inner()).stop = false;
@@ -316,13 +337,14 @@ impl Pep {
             .name(format!("iya-pep {}", self.inner.config.name))
             .spawn(move || inner.run())
             .map_err(|err| PepError::new("config", format!("the PEP's thread could not start: {err}")))?;
-        *worker = Some(handle);
+        *self.worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
         Ok(())
     }
 
     /// Stops the background work and waits for it. Queued records are sent
     /// once more first.
     pub fn stop(&self) {
+        let _lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
         let handle = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(handle) = handle {
             self.inner.wake.lock().unwrap_or_else(|e| e.into_inner()).stop = true;
@@ -377,7 +399,7 @@ impl Pep {
         }
         self.inner.counters.events_received.fetch_add(1, Ordering::Relaxed);
         self.inner.timing.lock().unwrap_or_else(|e| e.into_inner()).last_event = Some(Instant::now());
-        self.inner.permits.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.inner.clear_permits();
         self.inner.wake.lock().unwrap_or_else(|e| e.into_inner()).pull = true;
         self.inner.signal.notify_all();
         true
@@ -554,8 +576,16 @@ impl Inner {
     fn service_failed(&self) {
         if self.config.mode == Mode::Central && self.config.permit_cache_ms > 0 {
             self.service_failing.store(true, Ordering::Relaxed);
-            self.permits.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            self.clear_permits();
         }
+    }
+
+    /// Drops every cached Permit and moves the epoch on, so an answer still
+    /// in flight is not cached after this (`decide_central`).
+    fn clear_permits(&self) {
+        let mut permits = self.permits.lock().unwrap_or_else(|e| e.into_inner());
+        self.permit_epoch.fetch_add(1, Ordering::SeqCst);
+        permits.clear();
     }
 
     fn heartbeat(&self) -> bool {
@@ -606,6 +636,7 @@ impl Inner {
     /// alone, for the subject properties it declares.
     /// Returns whether anything new is held.
     fn pull_result(&self) -> Result<bool, PepError> {
+        let _gate = self.pull_gate.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(feature = "local")]
         if self.config.mode == Mode::Local {
             let current = self.held.read().unwrap_or_else(|e| e.into_inner()).clone();
@@ -662,6 +693,11 @@ impl Inner {
         let mut register_retry = REGISTER_RETRY_FIRST;
         let register_retry_max = Duration::from_millis(self.config.heartbeat_interval_ms).max(REGISTER_RETRY_FIRST);
         let mut next_pull = now + self.poll_period();
+        // `central` with a Permit cache: expired Permits nobody asks for
+        // again are swept out once per lifetime, rather than waiting to be
+        // evicted.
+        let sweep_every = Duration::from_millis(self.config.permit_cache_ms).max(TICK);
+        let mut next_sweep = now + sweep_every;
         loop {
             let pull_asked = {
                 let mut wake = self.wake.lock().unwrap_or_else(|e| e.into_inner());
@@ -709,6 +745,10 @@ impl Inner {
                 next_records = now + RECORDS_INTERVAL;
                 self.ship_records();
             }
+            if self.config.permit_cache_ms > 0 && now >= next_sweep {
+                next_sweep = now + sweep_every;
+                self.permits.lock().unwrap_or_else(|e| e.into_inner()).sweep();
+            }
             {
                 let mut t = self.timing.lock().unwrap_or_else(|e| e.into_inner());
                 t.next_pull = Some(next_pull);
@@ -735,19 +775,16 @@ impl Inner {
         let cache_for = Duration::from_millis(self.config.permit_cache_ms);
         let cache_key = body.to_string();
         if !cache_for.is_zero() && !self.service_failing.load(Ordering::Relaxed) {
-            let mut permits = self.permits.lock().unwrap_or_else(|e| e.into_inner());
-            match permits.get(&cache_key) {
-                Some((at, decision)) if at.elapsed() < cache_for => {
-                    self.counters.permit_cache_hits.fetch_add(1, Ordering::Relaxed);
-                    return decision.clone();
-                }
-                Some(_) => {
-                    permits.remove(&cache_key);
-                }
-                None => {}
+            if let Some(decision) = self.permits.lock().unwrap_or_else(|e| e.into_inner()).get(&cache_key) {
+                self.counters.permit_cache_hits.fetch_add(1, Ordering::Relaxed);
+                return decision;
             }
         }
         let url = format!("{}/access/v1/evaluation", self.base());
+        // Read before the service is asked: an event or a failure that
+        // clears the cache while the call is in flight moves it on, and the
+        // answer is then not cached.
+        let epoch = self.permit_epoch.load(Ordering::SeqCst);
         let answer = match self.credential.call(Audience::Access, "POST", &url, "application/json", &[], Some(&Body::Json(&body))) {
             Ok(answer) => answer,
             Err(err) => {
@@ -788,7 +825,10 @@ impl Inner {
             self.service_failing.store(false, Ordering::Relaxed);
         }
         if !cache_for.is_zero() && decision.is_permit() {
-            self.permits.lock().unwrap_or_else(|e| e.into_inner()).insert(cache_key, (Instant::now(), decision.clone()));
+            let mut permits = self.permits.lock().unwrap_or_else(|e| e.into_inner());
+            if self.permit_epoch.load(Ordering::SeqCst) == epoch {
+                permits.put(cache_key, decision.clone());
+            }
         }
         decision
     }

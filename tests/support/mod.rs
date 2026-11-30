@@ -89,6 +89,13 @@ pub struct Script {
     /// The PIP's answer body.
     pub pip_answer: String,
     pub register_status: u16,
+    /// The next catalogue answer is held back this long, with the script
+    /// unlocked, so another request can be served meanwhile (a slow pull).
+    pub catalogue_delay_once_ms: u64,
+    /// When set (and no scripted answer is queued), the evaluation permits
+    /// exactly the subjects whose id starts with this, and says whose
+    /// request it answered in `context.subject`.
+    pub permit_subject_prefix: Option<String>,
 }
 
 impl Default for Script {
@@ -107,6 +114,8 @@ impl Default for Script {
             obligations_profile: false,
             pip_answer: String::new(),
             register_status: 201,
+            catalogue_delay_once_ms: 0,
+            permit_subject_prefix: None,
         }
     }
 }
@@ -118,9 +127,15 @@ pub struct Stub {
     server: Arc<tiny_http::Server>,
 }
 
+/// How many requests the stub serves at once. More than one, so the
+/// concurrency tests can have a request held while another is answered.
+const STUB_THREADS: usize = 8;
+
 impl Drop for Stub {
     fn drop(&mut self) {
-        self.server.unblock();
+        for _ in 0..STUB_THREADS {
+            self.server.unblock();
+        }
     }
 }
 
@@ -131,34 +146,45 @@ impl Stub {
         let base = format!("http://127.0.0.1:{port}/realm/{REALM}");
         let seen = Arc::new(Mutex::new(Vec::new()));
         let script = Arc::new(Mutex::new(Script::default()));
-        let (s, sc, srv, b) = (seen.clone(), script.clone(), server.clone(), base.clone());
-        thread::spawn(move || {
-            let mut tokens = 0u32;
-            let mut nonce_asked = false;
-            for mut request in srv.incoming_requests() {
-                let mut body = String::new();
-                let _ = request.as_reader().read_to_string(&mut body);
-                let url = request.url().to_string();
-                let (path, query) = match url.split_once('?') {
-                    Some((p, q)) => (p.to_string(), q.to_string()),
-                    None => (url.clone(), String::new()),
-                };
-                let one = Seen {
-                    method: request.method().to_string(),
-                    path: path.clone(),
-                    query,
-                    headers: request.headers().iter().map(|h| (h.field.to_string(), h.value.to_string())).collect(),
-                    body,
-                };
-                s.lock().unwrap().push(one.clone());
-                let (status, out, headers) = answer(&b, &one, &mut sc.lock().unwrap(), &mut tokens, &mut nonce_asked);
-                let mut response = tiny_http::Response::from_string(out).with_status_code(status);
-                for (name, value) in headers {
-                    response.add_header(tiny_http::Header::from_bytes(name.as_bytes(), value.as_bytes()).unwrap());
+        let counters = Arc::new(Mutex::new((0u32, false)));
+        for _ in 0..STUB_THREADS {
+            let (s, sc, srv, b, counters) = (seen.clone(), script.clone(), server.clone(), base.clone(), counters.clone());
+            thread::spawn(move || {
+                while let Ok(mut request) = srv.recv() {
+                    let mut body = String::new();
+                    let _ = request.as_reader().read_to_string(&mut body);
+                    let url = request.url().to_string();
+                    let (path, query) = match url.split_once('?') {
+                        Some((p, q)) => (p.to_string(), q.to_string()),
+                        None => (url.clone(), String::new()),
+                    };
+                    let one = Seen {
+                        method: request.method().to_string(),
+                        path: path.clone(),
+                        query,
+                        headers: request.headers().iter().map(|h| (h.field.to_string(), h.value.to_string())).collect(),
+                        body,
+                    };
+                    s.lock().unwrap().push(one.clone());
+                    let (status, out, headers, delay) = {
+                        let mut script = sc.lock().unwrap();
+                        let mut c = counters.lock().unwrap();
+                        let (tokens, nonce_asked) = &mut *c;
+                        let (status, out, headers) = answer(&b, &one, &mut script, tokens, nonce_asked);
+                        let delay = if one.path.ends_with("/xacml/pep/authzen-catalogue") { std::mem::take(&mut script.catalogue_delay_once_ms) } else { 0 };
+                        (status, out, headers, delay)
+                    };
+                    if delay > 0 {
+                        thread::sleep(Duration::from_millis(delay));
+                    }
+                    let mut response = tiny_http::Response::from_string(out).with_status_code(status);
+                    for (name, value) in headers {
+                        response.add_header(tiny_http::Header::from_bytes(name.as_bytes(), value.as_bytes()).unwrap());
+                    }
+                    let _ = request.respond(response);
                 }
-                let _ = request.respond(response);
-            }
-        });
+            });
+        }
         Stub { base, seen, script, server }
     }
 
@@ -241,6 +267,11 @@ fn answer(base: &str, r: &Seen, script: &mut Script, tokens: &mut u32, nonce_ask
             (s, b, h)
         }
         ("POST", "/xacml/pip") => (200, script.pip_answer.clone(), vec![("Content-Type".into(), "application/xml".into())]),
+        ("POST", "/access/v1/evaluation") if script.evaluations.is_empty() && script.permit_subject_prefix.is_some() => {
+            let id = r.json()["subject"]["id"].as_str().unwrap_or("").to_string();
+            let allowed = id.starts_with(script.permit_subject_prefix.as_deref().unwrap_or(""));
+            json_answer(200, json!({"decision": allowed, "context": {"reason_admin": format!("answered for {id}")}}))
+        }
         ("POST", "/access/v1/evaluation") => {
             let (status, value, extra) = script.evaluations.pop_front().unwrap_or_else(|| (script.evaluation_default.0, script.evaluation_default.1.clone(), Vec::new()));
             let (s, b, mut h) = json_answer(status, value);
@@ -260,10 +291,15 @@ fn answer(base: &str, r: &Seen, script: &mut Script, tokens: &mut u32, nonce_ask
 
 /// A P-256 key written to a temporary file; returns its path.
 pub fn key_file(tag: &str) -> String {
-    use p256::pkcs8::EncodePrivateKey;
-    let key = p256::ecdsa::SigningKey::from_slice(&[9u8; 32]).unwrap();
-    let pem = key.to_pkcs8_pem(Default::default()).unwrap().to_string();
     let path = std::env::temp_dir().join(format!("iya-pep-test-{tag}-{}.pem", std::process::id()));
-    std::fs::write(&path, pem).unwrap();
+    write_key(&path.to_string_lossy(), 9);
     path.to_string_lossy().into_owned()
+}
+
+/// Writes the P-256 key whose scalar is `seed` repeated to `path`.
+pub fn write_key(path: &str, seed: u8) {
+    use p256::pkcs8::EncodePrivateKey;
+    let key = p256::ecdsa::SigningKey::from_slice(&[seed; 32]).unwrap();
+    let pem = key.to_pkcs8_pem(Default::default()).unwrap().to_string();
+    std::fs::write(path, pem).unwrap();
 }

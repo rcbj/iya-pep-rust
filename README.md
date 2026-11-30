@@ -39,6 +39,20 @@ pep.on_policy_event(&event_payload);
 - **A cached Permit does not outlive an outage.** In `central` mode with `permitCacheMs`, a failed evaluation or a failed heartbeat drops every cached Permit, and none is served until the service answers an evaluation again.
 - **Obligations:** a Permit carries only obligations of the types named in `supportedObligations`. Anything else turns the Permit into a Deny.
 
+## Threads
+
+**One `Pep` serves every request thread.** It is `Send` and `Sync`; share it with an `Arc<Pep>` (or a `static`), and build it once, before the server starts listening. Every method takes `&self`.
+
+- **`decide`** may be called from any number of threads at once. Each answer is for the subject and access it was asked about: the Permit cache is keyed by the whole request, subject included. In `central` mode it is a blocking network call; on an async runtime use `decide_async` (the `tokio` feature) or `spawn_blocking`.
+- **A policy change wins over an answer in flight.** A Permit the service answered while `on_policy_event` (or a failed call) was clearing the cache is returned to its caller but not cached, so no later decide is served a Permit from before the change.
+- **The Permit cache is a bounded LRU** of `permitCacheMaxEntries` entries (10,000 by default). A hit makes an entry the most recently used, and an insert over the bound evicts the least recently used; both are O(1). An expired entry is dropped when it is read, and the background worker sweeps out the rest once per `permitCacheMs`.
+- **Pulls never overlap.** The background pull and `pull_now` take turns, so a slow pull can't install an older policy set over a newer one.
+- **`start` and `stop`** may be called from several threads; they take turns, and `status()` is never blocked by a `start` that is waiting for the service.
+- **`reload_key`** may run while tokens are being granted: a token granted to the old key while the key changed is not kept, and is asked for again with the new one.
+- **`on_policy_event`, `set_event_stream` and `status`** are cheap and may be called from any thread, including the host's signal-stream thread.
+
+`tests/concurrency.rs` holds all of this, with threads started together on a barrier and the races repeated over rounds.
+
 ## The PEP's credential
 
 The PEP has a key of its own: EC P-256, or RSA of 2048 bits or more. With it, the PEP:
@@ -64,6 +78,7 @@ The key is certified, and the PEP bound to its application, with iya-sts's `issu
 | `heartbeatIntervalMs` | 30000 | |
 | `decisionRecords` | true | `local`: each decision is sent to the service's audit log. |
 | `permitCacheMs` | 0 | `central` only; at most 60000. |
+| `permitCacheMaxEntries` | 10000 | `central`: the most Permits the cache holds, from 1 to 1000000. Past it the least recently used is evicted. |
 | `signals` | false | The host hands over `pep-policies-changed` events. |
 | `supportedObligations` | [] | Obligation types the application discharges. |
 | `tlsCa` | | PEM trust anchors for the service. |
@@ -83,6 +98,7 @@ docker build --target test .
 - **The engine:** it must match the reference engine on every case of the pinned corpus (`tests/corpus/`, iya-sts's `xacml/pep-corpus` version 1).
 - **The AuthZEN mapping:** held to the table the service and the container PEP are held to (`tests/authzen/`).
 - **Both modes and the control plane:** run against a stub PDP (`tests/central.rs`, `tests/local.rs`).
+- **Concurrency:** `tests/concurrency.rs` (and the `concurrency_` unit tests): parallel decides for different subjects, a policy event during decides, a key reload during a token grant, concurrent pulls, and `start`/`stop` from many threads. The stub serves several requests at once.
 
 ## License
 
