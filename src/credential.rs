@@ -84,6 +84,10 @@ struct Held {
 struct LoadedKey {
     key: Arc<SigningKey>,
     modified: Option<SystemTime>,
+    /// Moved on each time `reload_key` installs a different key. A token is
+    /// stored only if the generation it was asked for under is still the
+    /// current one, so a grant in flight across a key change is not kept.
+    generation: u64,
 }
 
 /// The credential.
@@ -111,7 +115,7 @@ fn origin(url: &str) -> String {
 fn read_key(path: &PathBuf) -> Result<LoadedKey, PepError> {
     let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
     let pem = std::fs::read_to_string(path).map_err(|err| PepError::new("config", format!("the assertion key {} could not be read: {err}", path.display())))?;
-    Ok(LoadedKey { key: Arc::new(SigningKey::from_pem(&pem)?), modified })
+    Ok(LoadedKey { key: Arc::new(SigningKey::from_pem(&pem)?), modified, generation: 0 })
 }
 
 impl Credential {
@@ -147,10 +151,11 @@ impl Credential {
         if modified == self.key.read().unwrap_or_else(|e| e.into_inner()).modified {
             return Ok(false);
         }
-        let loaded = read_key(&self.key_path)?;
+        let mut loaded = read_key(&self.key_path)?;
         let changed = {
             let mut held = self.key.write().unwrap_or_else(|e| e.into_inner());
             let changed = held.key.thumbprint() != loaded.key.thumbprint();
+            loaded.generation = if changed { held.generation + 1 } else { held.generation };
             *held = loaded;
             changed
         };
@@ -162,6 +167,16 @@ impl Credential {
 
     fn signing_key(&self) -> Arc<SigningKey> {
         self.key.read().unwrap_or_else(|e| e.into_inner()).key.clone()
+    }
+
+    /// The key and its generation, read together.
+    fn signing_key_and_generation(&self) -> (Arc<SigningKey>, u64) {
+        let held = self.key.read().unwrap_or_else(|e| e.into_inner());
+        (held.key.clone(), held.generation)
+    }
+
+    fn key_generation(&self) -> u64 {
+        self.key.read().unwrap_or_else(|e| e.into_inner()).generation
     }
 
     fn nonce(&self, url: &str, role: &str) -> Option<String> {
@@ -176,7 +191,10 @@ impl Credential {
     }
 
     fn proof(&self, method: &str, url: &str, token: Option<&str>, nonce: Option<&str>) -> String {
-        let key = self.signing_key();
+        self.proof_with(&self.signing_key(), method, url, token, nonce)
+    }
+
+    fn proof_with(&self, key: &SigningKey, method: &str, url: &str, token: Option<&str>, nonce: Option<&str>) -> String {
         let mut claims = json!({"jti": random_id(), "htm": method, "htu": htu(url), "iat": now_s()});
         if let Some(token) = token {
             claims["ath"] = Value::String(b64url(&Sha256::digest(token.as_bytes())));
@@ -187,13 +205,13 @@ impl Credential {
         key.jws(json!({"typ": "dpop+jwt", "jwk": key.jwk()}), &claims)
     }
 
-    fn assertion(&self, audience: &str) -> String {
+    fn assertion_with(&self, key: &SigningKey, audience: &str) -> String {
         let now = now_s();
         let claims = json!({
             "iss": self.name, "sub": self.name, "aud": audience,
             "iat": now, "exp": now + ASSERTION_LIFETIME_S, "jti": random_id()
         });
-        self.signing_key().jws(json!({"typ": "JWT"}), &claims)
+        key.jws(json!({"typ": "JWT"}), &claims)
     }
 
     fn fresh(&self, audience: Audience) -> Option<String> {
@@ -229,31 +247,56 @@ impl Credential {
                 return Err(PepError::new("refused", why.clone()));
             }
         }
-        match self.fetch(audience) {
-            Ok(held) => {
-                let value = held.value.clone();
-                self.tokens.lock().unwrap_or_else(|e| e.into_inner())[audience.index()] = Some(held);
-                self.refused_until.lock().unwrap_or_else(|e| e.into_inner())[audience.index()] = None;
-                Ok(value)
-            }
-            Err(err) => {
-                if err.code == "refused" {
-                    self.refused_until.lock().unwrap_or_else(|e| e.into_inner())[audience.index()] = Some((Instant::now() + REFUSED_HOLD, err.message.clone()));
+        // A grant asked for with one key is bound to it. If `reload_key`
+        // installs another while the grant is in flight, the token is not
+        // kept (it would be presented with the new key's proofs): it is
+        // asked for again with the new key. Bounded, for a key file that
+        // keeps changing.
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            let (key, generation) = self.signing_key_and_generation();
+            match self.fetch(audience, &key) {
+                Ok(held) => {
+                    let value = held.value.clone();
+                    {
+                        // The tokens lock is taken before the generation is
+                        // read: `reload_key` moves the generation on before
+                        // it takes this lock to clear the tokens, so either
+                        // this sees the new generation or the clear comes
+                        // after this store.
+                        let mut tokens = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+                        if self.key_generation() != generation {
+                            drop(tokens);
+                            if attempts < 3 {
+                                continue;
+                            }
+                            return Err(PepError::new("transport", "the assertion key changed while every token grant was in flight"));
+                        }
+                        tokens[audience.index()] = Some(held);
+                    }
+                    self.refused_until.lock().unwrap_or_else(|e| e.into_inner())[audience.index()] = None;
+                    return Ok(value);
                 }
-                Err(err)
+                Err(err) => {
+                    if err.code == "refused" {
+                        self.refused_until.lock().unwrap_or_else(|e| e.into_inner())[audience.index()] = Some((Instant::now() + REFUSED_HOLD, err.message.clone()));
+                    }
+                    return Err(err);
+                }
             }
         }
     }
 
-    fn fetch(&self, audience: Audience) -> Result<Held, PepError> {
+    fn fetch(&self, audience: Audience, key: &SigningKey) -> Result<Held, PepError> {
         let token_url = format!("{}{TOKEN_PATH}", self.base);
         let mut retried = false;
         loop {
             let nonce = self.nonce(&token_url, "token");
-            let dpop = self.proof("POST", &token_url, None, nonce.as_deref());
+            let dpop = self.proof_with(key, "POST", &token_url, None, nonce.as_deref());
             let form = [
                 ("grant_type", JWT_BEARER.to_string()),
-                ("assertion", self.assertion(&token_url)),
+                ("assertion", self.assertion_with(key, &token_url)),
                 ("client_id", self.client_id.clone()),
                 ("scope", audience.scope().to_string()),
                 ("resource", format!("{}{}", self.base, audience.path())),
