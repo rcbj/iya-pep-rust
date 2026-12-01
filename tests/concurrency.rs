@@ -10,7 +10,8 @@
 //! - an event during a storm of decides leaves no stale Permit
 //! - a token granted for the old key is not kept after `reload_key`
 //! - two pulls at once never install the older policy set (`local`), and
-//!   two pulls answered revisions N and N-1 in either order end on N
+//!   two pulls answered revisions N and N-1 in either order end on N,
+//!   and K pulls at once against a restored service adopt its lower set
 //! - `start` and `stop` from many threads leave a PEP whose `running`
 //!   matches a live worker, and `status` is not blocked by a slow `start`
 //!
@@ -393,6 +394,55 @@ mod local {
             assert_eq!(status.sync_token, format!("r{n}"), "round {round}: the older set was installed last");
             // n is odd: its set denies read, n-1's permits it.
             assert!(!pep.decide(&user("alice"), &Access::new("read", "order", "1")).is_permit(), "round {round}");
+        }
+    }
+
+    /// A service whose repository went back answers every pull the same
+    /// lower revision. `LOWERED_AGREEMENT` pulls started together on a
+    /// barrier are counted one at a time under the pull gate, so the last
+    /// of them adopts the restored set, whatever order they run in; and
+    /// then a newer set is installed as usual, round after round.
+    #[test]
+    fn concurrency_pulls_at_once_against_a_restored_service_adopt_it() {
+        use iya_pep::local::LOWERED_AGREEMENT;
+        let at = |n: u64, allowed: bool, stub: &Stub| {
+            let mut row = permit_read(allowed);
+            row["revision"] = json!(n);
+            let mut s = stub.script.lock().unwrap();
+            s.policies = vec![row];
+            s.policy_token = format!("r{n}");
+            s.policy_revision = Some(n);
+        };
+        let stub = Stub::start();
+        at(1000, true, &stub);
+        let mut c = PepConfig::new(NAME, Mode::Local, &key_file("conc-restored"), &stub.base, APP);
+        c.heartbeat_interval_ms = 60_000;
+        let pep = Arc::new(Pep::new(c).unwrap());
+        pep.pull_now().unwrap();
+        for round in 1..=20u64 {
+            // Restored to a lower revision, under which read is denied.
+            let restored = round;
+            at(restored, false, &stub);
+            let barrier = Arc::new(Barrier::new(LOWERED_AGREEMENT as usize));
+            let pulls: Vec<_> = (0..LOWERED_AGREEMENT)
+                .map(|_| {
+                    let (pep, barrier) = (pep.clone(), barrier.clone());
+                    thread::spawn(move || {
+                        barrier.wait();
+                        pep.pull_now()
+                    })
+                })
+                .collect();
+            for p in pulls {
+                p.join().unwrap().unwrap();
+            }
+            let status = pep.status();
+            assert_eq!((status.sync_token.clone(), status.policy_revision), (format!("r{restored}"), Some(restored)), "round {round}");
+            assert!(!pep.decide(&user("alice"), &Access::new("read", "order", "1")).is_permit(), "round {round}");
+            // The service moves on from there; the next change is newer.
+            at(1000 + round, true, &stub);
+            pep.pull_now().unwrap();
+            assert_eq!(pep.status().policy_revision, Some(1000 + round), "round {round}");
         }
     }
 }

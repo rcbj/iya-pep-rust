@@ -553,6 +553,7 @@ name = "iya-pep"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "log",
  "native-tls",
  "p256",
  "rand",

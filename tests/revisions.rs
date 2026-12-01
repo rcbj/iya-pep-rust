@@ -6,15 +6,20 @@
 //! document never goes backwards, a `304` raises the revision held and never
 //! lowers it, the heartbeat reports it, a `503 temporarily_unavailable` keeps
 //! the set held, and a service that sends no revisions is followed by its
-//! token as before. (Two pulls racing on revisions N and N-1 are in
-//! `tests/concurrency.rs`.)
+//! token as before. A service whose repository went back (restored from a
+//! backup, or a memory store restarted) is followed after
+//! `LOWERED_AGREEMENT` agreeing answers, and a single stale answer is still
+//! refused. (Two pulls racing on revisions N and N-1, and on a restored
+//! service, are in `tests/concurrency.rs`.)
 
 #![cfg(feature = "local")]
 
 mod support;
 
+use std::sync::{Mutex, Once};
 use std::time::Duration;
 
+use iya_pep::local::LOWERED_AGREEMENT;
 use iya_pep::{Access, EventStream, Mode, Pep, PepConfig, Subject};
 use serde_json::{json, Map, Value};
 use support::{key_file, Stub, APP, NAME};
@@ -133,7 +138,7 @@ fn a_document_never_goes_backwards() {
 }
 
 #[test]
-fn a_304_raises_the_revision_held_and_never_lowers_it() {
+fn a_304_raises_the_revision_held_and_one_lower_does_not_lower_it() {
     let stub = stub_at_5();
     let pep = Pep::new(config(&stub, "rev-304")).unwrap();
     pep.pull_now().unwrap();
@@ -144,7 +149,7 @@ fn a_304_raises_the_revision_held_and_never_lowers_it() {
     let s = pep.status();
     assert_eq!((s.sync_token.as_str(), s.policy_revision), ("p5", Some(8)));
     assert_eq!(s.pulls_changed, 1, "a raised revision is not a new set");
-    // A node behind answers 304 at 6: the revision held stays 8.
+    // A node behind answers 304 at 6, once: the revision held stays 8.
     stub.script.lock().unwrap().policy_revision = Some(6);
     pep.pull_now().unwrap();
     assert_eq!(pep.status().policy_revision, Some(8));
@@ -274,4 +279,192 @@ fn after_a_503_the_worker_pulls_again_at_retry_after() {
     assert_eq!(stub.count("/xacml/pep/policies"), before + 2, "the event's pull (503) and the retry");
     assert!(!read_permitted(&pep));
     pep.stop();
+}
+
+// ---------------------------------------------------------------------------
+// A SERVICE WHOSE REPOSITORY WENT BACK: restored from a backup, or a memory
+// store restarted. Its lower revision is adopted after `LOWERED_AGREEMENT`
+// agreeing answers; a single stale answer is still refused; the run is
+// logged once when it begins and once when it is adopted.
+// ---------------------------------------------------------------------------
+
+/// Every warning logged in this test binary. The crate logs through the
+/// `log` facade; this is the host's logger, installed once. Tests run in
+/// parallel, so each one reads only the lines naming its own tokens.
+struct Warnings;
+
+static WARNINGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+impl log::Log for Warnings {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        metadata.level() <= log::Level::Warn
+    }
+    fn log(&self, record: &log::Record) {
+        if self.enabled(record.metadata()) {
+            WARNINGS.lock().unwrap().push(record.args().to_string());
+        }
+    }
+    fn flush(&self) {}
+}
+
+fn warnings_naming(token: &str) -> usize {
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        log::set_logger(&Warnings).unwrap();
+        log::set_max_level(log::LevelFilter::Warn);
+    });
+    WARNINGS.lock().unwrap().iter().filter(|w| w.contains(token)).count()
+}
+
+/// The stub's repository went back to `revision`: the set it holds now, its
+/// token and revision, answered on every pull from here on.
+fn restore(stub: &Stub, token: &str, revision: u64, read_allowed: bool) {
+    let mut s = stub.script.lock().unwrap();
+    s.policies = vec![orders(read_allowed, Some(revision))];
+    s.policy_token = token.into();
+    s.policy_revision = Some(revision);
+}
+
+#[test]
+fn a_restored_service_is_refused_then_adopted_after_k_agreeing_answers() {
+    warnings_naming("");
+    let stub = stub_at_5();
+    let pep = Pep::new(config(&stub, "rev-restored")).unwrap();
+    pep.pull_now().unwrap();
+    // Restored from a backup taken at revision 2, under which read is
+    // denied.
+    restore(&stub, "restored-p2", 2, false);
+    for answer in 1..LOWERED_AGREEMENT {
+        pep.pull_now().unwrap();
+        let s = pep.status();
+        assert_eq!((s.sync_token.as_str(), s.policy_revision), ("p5", Some(5)), "adopted after {answer} answer(s)");
+        assert!(read_permitted(&pep));
+        assert_eq!(warnings_naming("restored-p2"), 1, "the refusal is logged once, when the run begins");
+    }
+    pep.pull_now().unwrap();
+    let s = pep.status();
+    assert_eq!((s.sync_token.as_str(), s.policy_revision), ("restored-p2", Some(2)), "the restored set was not adopted");
+    assert!(!read_permitted(&pep), "the restored set does not decide");
+    assert_eq!(s.pulls_refused, u64::from(LOWERED_AGREEMENT - 1));
+    assert_eq!(s.last_error, "");
+    assert_eq!(warnings_naming("restored-p2"), 2, "the adoption is logged once");
+    // From here the service is followed as usual: a 304 at 2 is current, and
+    // the next change, at 3, is installed at once.
+    pep.pull_now().unwrap();
+    assert_eq!(pep.status().policy_revision, Some(2));
+    restore(&stub, "restored-p3", 3, true);
+    pep.pull_now().unwrap();
+    assert_eq!((pep.status().sync_token, pep.status().policy_revision), ("restored-p3".to_string(), Some(3)));
+    assert!(read_permitted(&pep));
+    assert_eq!(warnings_naming("restored-p2"), 2);
+}
+
+#[test]
+fn lower_answers_that_disagree_on_the_token_are_not_adopted() {
+    let stub = stub_at_5();
+    let pep = Pep::new(config(&stub, "rev-disagree")).unwrap();
+    pep.pull_now().unwrap();
+    // Revision 2 under two tokens, alternately: no two consecutive answers
+    // agree, so none is adopted however many arrive.
+    let row = || orders(false, Some(2));
+    stub.script.lock().unwrap().policy_answers.extend([set("dis-a", 2, row()), set("dis-b", 2, row()), set("dis-a", 2, row()), set("dis-b", 2, row())]);
+    for _ in 0..4 {
+        pep.pull_now().unwrap();
+    }
+    assert_eq!((pep.status().sync_token.as_str(), pep.status().policy_revision), ("p5", Some(5)));
+    // Then the same answer, agreeing: adopted on the K-th.
+    for _ in 0..LOWERED_AGREEMENT {
+        stub.script.lock().unwrap().policy_answers.push_back(set("dis-a", 2, row()));
+    }
+    for _ in 1..LOWERED_AGREEMENT {
+        pep.pull_now().unwrap();
+        assert_eq!(pep.status().sync_token, "p5");
+    }
+    pep.pull_now().unwrap();
+    assert_eq!((pep.status().sync_token.as_str(), pep.status().policy_revision), ("dis-a", Some(2)));
+}
+
+#[test]
+fn a_stale_answer_between_current_ones_is_still_refused() {
+    // The race guard: a node a moment behind answers revision 4 now and
+    // then, between answers at the revision held. However many stale
+    // answers there are, no K of them are consecutive, so none is adopted.
+    warnings_naming("");
+    let stub = stub_at_5();
+    let pep = Pep::new(config(&stub, "rev-stale")).unwrap();
+    pep.pull_now().unwrap();
+    for _ in 0..4 {
+        {
+            let mut s = stub.script.lock().unwrap();
+            for _ in 1..LOWERED_AGREEMENT {
+                s.policy_answers.push_back(set("stale-p4", 4, orders(false, Some(4))));
+            }
+        }
+        for _ in 1..LOWERED_AGREEMENT {
+            pep.pull_now().unwrap();
+        }
+        // The current node: a 304 at 5, which ends the run.
+        pep.pull_now().unwrap();
+    }
+    let s = pep.status();
+    assert_eq!((s.sync_token.as_str(), s.policy_revision), ("p5", Some(5)));
+    assert!(read_permitted(&pep));
+    assert_eq!(s.pulls_refused, 4 * u64::from(LOWERED_AGREEMENT - 1));
+    // A run of stale answers is logged when it begins, so once per run.
+    assert_eq!(warnings_naming("stale-p4"), 4);
+}
+
+#[test]
+fn a_304_with_a_lower_revision_lowers_the_revision_held_only_after_k() {
+    // A memory store restarted with the same policies: the token is the
+    // same, so every pull is a 304, naming revision 2.
+    let stub = stub_at_5();
+    let pep = Pep::new(config(&stub, "rev-304-lower")).unwrap();
+    pep.pull_now().unwrap();
+    stub.script.lock().unwrap().policy_revision = Some(2);
+    for answer in 1..LOWERED_AGREEMENT {
+        pep.pull_now().unwrap();
+        assert_eq!(pep.status().policy_revision, Some(5), "lowered after {answer} answer(s)");
+    }
+    pep.pull_now().unwrap();
+    let s = pep.status();
+    assert_eq!((s.sync_token.as_str(), s.policy_revision, s.pulls_changed), ("p5", Some(2), 1));
+    assert!(read_permitted(&pep), "the set held is kept");
+    // The document held at 5 was numbered by the history the service lost,
+    // so the next change, which numbers it 3, is installed at once.
+    restore(&stub, "p3", 3, false);
+    pep.pull_now().unwrap();
+    assert_eq!((pep.status().sync_token.as_str(), pep.status().policy_revision), ("p3", Some(3)));
+    assert!(!read_permitted(&pep));
+}
+
+#[test]
+fn the_document_check_runs_without_a_top_level_revision() {
+    let stub = stub_at_5();
+    let pep = Pep::new(config(&stub, "rev-doc-only")).unwrap();
+    pep.pull_now().unwrap();
+    // No top-level revision and no `Policy-Revision`, but the policy held at
+    // 5 is sent at 3.
+    stub.script.lock().unwrap().policy_answers.push_back((
+        200,
+        json!({"syncToken": "doc-only", "root": "orders", "policies": [orders(false, Some(3))], "withheld": [], "note": ""}),
+        vec![("ETag".into(), "\"doc-only\"".into())],
+    ));
+    pep.pull_now().unwrap();
+    let s = pep.status();
+    assert_eq!((s.sync_token.as_str(), s.policy_revision), ("p5", Some(5)));
+    assert!(read_permitted(&pep));
+    assert!(s.last_error.contains("policy orders is at revision 3"), "{}", s.last_error);
+}
+
+#[test]
+fn a_first_pull_is_full_and_installs_a_lower_revision_at_once() {
+    // The only full pull the crate makes is its first (it sends no token):
+    // a PEP started against a restored service holds its set at once.
+    let stub = stub_at_5();
+    restore(&stub, "fresh-p2", 2, false);
+    let pep = Pep::new(config(&stub, "rev-full")).unwrap();
+    pep.pull_now().unwrap();
+    assert_eq!((pep.status().sync_token.as_str(), pep.status().policy_revision), ("fresh-p2", Some(2)));
+    assert!(!read_permitted(&pep));
 }

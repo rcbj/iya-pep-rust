@@ -13,6 +13,9 @@ categories = ["authentication"]
 
 [dependencies]
 base64 = "0.22"
+# The `log` facade, as ureq already uses it: the host's logger, if it set
+# one, hears the warnings (a lower policy revision refused, then adopted).
+log = "0.4"
 native-tls = { version = "0.2", optional = true }
 p256 = { version = "0.14", features = ["ecdsa", "pem", "getrandom"] }
 rand = "0.8"
