@@ -20,7 +20,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
 
@@ -45,6 +45,13 @@ pub struct Held {
     pub policy_token: String,
     pub catalogue_token: String,
     pub subject_designators: Vec<Designator>,
+    /// The repository revision of the set held (iya-sts#2352): the one it
+    /// was installed at, or a higher one a `304` named since. `None` from a
+    /// service that sends no revisions, which is then followed by its token
+    /// alone, as before.
+    pub revision: Option<u64>,
+    /// Each held document's revision, by its name in the repository.
+    pub documents: HashMap<String, u64>,
 }
 
 /// What one pull did.
@@ -54,6 +61,45 @@ pub enum Pulled {
     Unchanged,
     /// A new set (or catalogue) is held.
     Changed,
+    /// Nothing new is held, but a `304` named a higher revision, which the
+    /// set held is at from now on.
+    Raised,
+    /// The service is still numbering a change (`503
+    /// temporarily_unavailable`): the held set is kept, and the service asks
+    /// for the pull again after `Retry-After`, when it said.
+    Deferred(Option<Duration>),
+}
+
+/// Why a policy set the service answered was not installed. The set held is
+/// kept either way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refused {
+    /// Its revision is lower than the one held: a node a moment behind
+    /// answered. Expected, and not an error.
+    Older { held: u64, offered: u64 },
+    /// One of its documents is older than the copy held.
+    OlderDocument { name: String, held: u64, offered: u64 },
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Refused::Older { held, offered } => write!(f, "a policy set at revision {offered} was not installed over revision {held}"),
+            Refused::OlderDocument { name, held, offered } => {
+                write!(f, "a policy set was not installed: its policy {name} is at revision {offered}, older than the {held} held")
+            }
+        }
+    }
+}
+
+/// What one pull brought.
+pub struct Pull {
+    pub pulled: Pulled,
+    /// What to hold from now on, when it changed (a new set, a new
+    /// catalogue, or a raised revision).
+    pub fresh: Option<Held>,
+    /// The policy set the service answered and the PEP refused, if any.
+    pub refused: Option<Refused>,
 }
 
 fn quoted(token: &str) -> String {
@@ -64,20 +110,83 @@ fn unquote(etag: &str) -> String {
     etag.trim().trim_start_matches("W/").trim_matches('"').to_string()
 }
 
+/// A revision: a non-negative integer, in a JSON number or a header.
+fn revision_of(value: &Value) -> Option<u64> {
+    value.as_u64()
+}
+
+fn header_revision(text: &str) -> Option<u64> {
+    text.trim().parse::<u64>().ok()
+}
+
+/// `Retry-After` in seconds. An HTTP date, or nothing, is no hint: the PEP
+/// polls again at its next scheduled pull.
+fn retry_after(text: &str) -> Option<Duration> {
+    text.trim().parse::<u64>().ok().map(Duration::from_secs)
+}
+
+/// Whether a set at `revision`, with these document revisions, may replace
+/// `held`. Only a STRICTLY LOWER revision is refused: the service changes
+/// the token without raising the revision for a change that decides nothing
+/// (a description, an orphan mark), so a set at the revision held under a
+/// new token is installed and its token adopted. A service that sends no
+/// revision, or a set held without one, is followed by its token alone, as
+/// before revisions.
+pub fn admit(held: Option<&Held>, revision: Option<u64>, documents: &HashMap<String, u64>) -> Result<(), Refused> {
+    let (Some(held), Some(offered)) = (held, revision) else { return Ok(()) };
+    let Some(current) = held.revision else { return Ok(()) };
+    if offered < current {
+        return Err(Refused::Older { held: current, offered });
+    }
+    for (name, offered) in documents {
+        if let Some(&kept) = held.documents.get(name) {
+            if *offered < kept {
+                return Err(Refused::OlderDocument { name: name.clone(), held: kept, offered: *offered });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Pulls the policies and the catalogue, and compiles. `held` is what is
 /// held now, whose tokens are sent and whose parts are kept on `304`.
-pub fn pull(credential: &Credential, base: &str, name: &str, held: Option<&Arc<Held>>) -> Result<(Pulled, Option<Held>), PepError> {
+///
+/// The revision check is made here against `held`, so the caller must hold
+/// what it passes until it has installed what comes back: `Pep`'s pull gate
+/// is held across the whole pull and the install, so a pull finishing
+/// later can never install a set older than the one an earlier pull did.
+pub fn pull(credential: &Credential, base: &str, name: &str, held: Option<&Arc<Held>>) -> Result<Pull, PepError> {
     let policies_url = format!("{base}/xacml/pep/policies?scope=bound-application&pep={}", url::form_urlencoded::byte_serialize(name.as_bytes()).collect::<String>());
     let catalogue_url = format!("{base}/xacml/pep/authzen-catalogue");
     let etag = |token: Option<&str>| token.filter(|t| !t.is_empty()).map(|t| vec![("If-None-Match", quoted(t))]).unwrap_or_default();
+    let held_revision = held.and_then(|h| h.revision);
 
     let answer = credential.call(Audience::Pep, "GET", &policies_url, "application/json", &etag(held.map(|h| h.policy_token.as_str())), None)?;
+    let told = header_revision(&answer.policy_revision);
+    let mut refused = None;
+    // A `304` naming a higher revision than the one held: the same set,
+    // now known to be current at that revision. Never lowered.
+    let mut raised = None;
     let policies = match answer.status {
-        304 if held.is_some() => None,
+        304 if held.is_some() => {
+            raised = told.filter(|told| held_revision.is_none_or(|current| *told > current));
+            None
+        }
         200 => {
             let json = answer.json().ok_or_else(|| PepError::new("policy", "the policy pull is not JSON"))?;
             let token = json["syncToken"].as_str().map(str::to_string).unwrap_or_else(|| unquote(&answer.etag));
-            Some((rows(&json)?, token))
+            let revision = revision_of(&json["revision"]).or(told);
+            let documents = document_revisions(&json);
+            match admit(held.map(|h| h.as_ref()), revision, &documents) {
+                Ok(()) => Some((rows(&json)?, token, revision, documents)),
+                Err(why) => {
+                    refused = Some(why);
+                    None
+                }
+            }
+        }
+        503 if answer.json().is_some_and(|j| j["error"] == "temporarily_unavailable") => {
+            return Ok(Pull { pulled: Pulled::Deferred(retry_after(&answer.retry_after)), fresh: None, refused: None });
         }
         status => return Err(refusal("the policy pull", status, &answer.body)),
     };
@@ -95,14 +204,30 @@ pub fn pull(credential: &Credential, base: &str, name: &str, held: Option<&Arc<H
     };
 
     if policies.is_none() && catalogue.is_none() {
-        return Ok((Pulled::Unchanged, None));
+        let fresh = match (raised, held) {
+            (Some(revision), Some(h)) => Some(Held {
+                policies: h.policies.clone(),
+                catalogue: h.catalogue.clone(),
+                policy_token: h.policy_token.clone(),
+                catalogue_token: h.catalogue_token.clone(),
+                subject_designators: h.subject_designators.clone(),
+                revision: Some(revision),
+                documents: h.documents.clone(),
+            }),
+            _ => None,
+        };
+        let pulled = if fresh.is_some() { Pulled::Raised } else { Pulled::Unchanged };
+        return Ok(Pull { pulled, fresh, refused });
     }
-    let (compiled, policy_token) = match policies {
-        Some((rows, token)) => (Arc::new(Policies::compile(&rows).map_err(|e| PepError::new("policy", format!("the pulled set does not compile: {e}")))?), token),
-        // Only the catalogue changed: the compiled set is kept as it is.
+    let (compiled, policy_token, revision, documents) = match policies {
+        Some((rows, token, revision, documents)) => {
+            (Arc::new(Policies::compile(&rows).map_err(|e| PepError::new("policy", format!("the pulled set does not compile: {e}")))?), token, revision, documents)
+        }
+        // Only the catalogue changed: the compiled set is kept as it is,
+        // at its revision or the higher one a `304` named.
         None => {
-            let h = held.expect("a 304 only with a held set");
-            (h.policies.clone(), h.policy_token.clone())
+            let h = held.expect("a 304 or a refusal only with a held set");
+            (h.policies.clone(), h.policy_token.clone(), raised.or(h.revision), h.documents.clone())
         }
     };
     let (catalogue, catalogue_token) = match catalogue {
@@ -113,7 +238,23 @@ pub fn pull(credential: &Credential, base: &str, name: &str, held: Option<&Arc<H
         }
     };
     let subject_designators = compiled.designators(ACCESS_SUBJECT);
-    Ok((Pulled::Changed, Some(Held { policies: compiled, catalogue, policy_token, catalogue_token, subject_designators })))
+    Ok(Pull { pulled: Pulled::Changed, fresh: Some(Held { policies: compiled, catalogue, policy_token, catalogue_token, subject_designators, revision, documents }), refused })
+}
+
+/// Each row's revision, by its name in the repository (the policy id when a
+/// row has no name). A row the service has not numbered yet is left out.
+fn document_revisions(json: &Value) -> HashMap<String, u64> {
+    json["policies"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .filter_map(|row| {
+                    let name = row["name"].as_str().or(row["policyId"].as_str())?;
+                    Some((name.to_string(), revision_of(&row["revision"])?))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn refusal(what: &str, status: u16, body: &str) -> PepError {

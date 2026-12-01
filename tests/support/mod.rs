@@ -83,6 +83,13 @@ pub struct Script {
     /// The policy set and its token.
     pub policies: Vec<Value>,
     pub policy_token: String,
+    /// The repository revision (iya-sts#2352): the body's `revision` and the
+    /// `Policy-Revision` header, on the 200 and the 304. `None` is a service
+    /// from before revisions, which sends neither.
+    pub policy_revision: Option<u64>,
+    /// Answers for `GET /xacml/pep/policies`, taken in order whatever the
+    /// request sent; when empty, the set above.
+    pub policy_answers: VecDeque<Scripted>,
     pub catalogue_rows: Vec<Value>,
     pub catalogue_token: String,
     pub obligations_profile: bool,
@@ -109,6 +116,8 @@ impl Default for Script {
             heartbeat_current: true,
             policies: Vec::new(),
             policy_token: "p1".into(),
+            policy_revision: None,
+            policy_answers: VecDeque::new(),
             catalogue_rows: Vec::new(),
             catalogue_token: "c1".into(),
             obligations_profile: false,
@@ -242,13 +251,26 @@ fn answer(base: &str, r: &Seen, script: &mut Script, tokens: &mut u32, nonce_ask
             json_answer(script.heartbeat_status, json!({"acknowledged": true, "name": NAME, "syncToken": script.policy_token, "current": script.heartbeat_current, "action": ""}))
         }
         ("GET", "/xacml/pep/policies") => {
-            let etag = format!("\"{}\"", script.policy_token);
-            if r.header("If-None-Match") == Some(etag.as_str()) {
-                return (304, String::new(), vec![("ETag".into(), etag)]);
+            if let Some((status, value, extra)) = script.policy_answers.pop_front() {
+                let (s, b, mut h) = json_answer(status, value);
+                h.extend(extra);
+                return (s, b, h);
             }
-            let (s, b, mut h) = json_answer(200, json!({"syncToken": script.policy_token, "root": "root", "policies": script.policies, "withheld": [], "note": ""}));
-            h.push(("ETag".into(), etag));
-            (s, b, h)
+            let etag = format!("\"{}\"", script.policy_token);
+            let mut h = vec![("ETag".into(), etag.clone())];
+            if let Some(revision) = script.policy_revision {
+                h.push(("Policy-Revision".into(), revision.to_string()));
+            }
+            if r.header("If-None-Match") == Some(etag.as_str()) {
+                return (304, String::new(), h);
+            }
+            let mut body = json!({"syncToken": script.policy_token, "root": "root", "policies": script.policies, "withheld": [], "note": ""});
+            if let Some(revision) = script.policy_revision {
+                body["revision"] = json!(revision);
+            }
+            let (s, b, mut base_headers) = json_answer(200, body);
+            base_headers.extend(h);
+            (s, b, base_headers)
         }
         ("GET", "/xacml/pep/authzen-catalogue") => {
             let etag = format!("\"{}\"", script.catalogue_token);

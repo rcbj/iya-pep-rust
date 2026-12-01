@@ -29,6 +29,10 @@ pub struct Answer {
     pub www_authenticate: String,
     /// `ETag`, or empty.
     pub etag: String,
+    /// `Policy-Revision` (the policy pull, iya-sts#2352), or empty.
+    pub policy_revision: String,
+    /// `Retry-After`, or empty.
+    pub retry_after: String,
 }
 
 impl Answer {
@@ -84,6 +88,8 @@ impl Client {
             dpop_nonce: header("dpop-nonce"),
             www_authenticate: response.all("www-authenticate").join(", "),
             etag: header("etag"),
+            policy_revision: header("policy-revision"),
+            retry_after: header("retry-after"),
             body: String::new(),
         };
         let mut buf = Vec::new();
