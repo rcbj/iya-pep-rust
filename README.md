@@ -9,6 +9,19 @@ It is the shared PEP for the Rust authentication libraries: [`oidc-caep-risc`](h
 - **`central`:** every decision is an AuthZEN evaluation (`POST /access/v1/evaluation`) at iya-sts. An optional Permit cache (`permitCacheMs`, at most 60 s) is off by default.
 - **`local`** (the `local` feature): a lightweight XACML 3.0 engine decides in process. It holds only the bound application's policies (`GET /xacml/pep/policies?scope=bound-application`) and the realm's AuthZEN catalogue. It refreshes them when a `pep-policies-changed` Shared Signals event arrives, at `fallbackPollMs` (5 minutes) otherwise, or at `pollIntervalMs` (15 s) when the host has no signal stream.
 
+### Policy revisions (`local`)
+
+The service numbers every change to a realm's policies with a **revision**, one higher than any before it (iya-sts#2352), and `GET /xacml/pep/policies` carries it: a top-level `revision`, a `revision` on each policy row, and a `Policy-Revision` header on the `200` and the `304`. Two pulls answered by two nodes a moment apart can arrive in either order, and the revision is how the PEP tells the newer answer from the older one.
+
+- **An older set is never installed.** A set whose `revision` is lower than the one held is discarded and the held set kept. That is expected, not an error, and is counted in `status().pulls_refused`. Only a strictly lower revision is refused: a set at the revision held under a new token is installed and its token adopted, because the service changes the token without raising the revision for a change that decides nothing (a description, an orphan mark).
+- **A document never goes backwards.** The PEP keeps each held policy's revision, and refuses a set that sends one of them at an older revision; that refusal is reported on `status().last_error` until a set is installed.
+- **A `304` raises the revision held** when its `Policy-Revision` is higher (a change outside the application's policies), and never lowers it.
+- **`503 temporarily_unavailable` keeps the held set.** The service is still numbering a change; the PEP pulls again after `Retry-After` or at its next scheduled pull, whichever is sooner (never sooner than a second). It is counted in `status().pulls_deferred`, not as a failure.
+- **The heartbeat reports `policyRevision`**: the revision held, or `null` while none is. The service then counts the PEP current only while it holds the current token and the current revision.
+- **`status().policy_revision`** is the revision held, read-only, beside `status().sync_token`. `None` while nothing is held, and from a service that sends no revisions.
+- **A service from before revisions** sends none, and the PEP follows its sync token alone, exactly as before. A set without a revision is installed by its token and clears the revision held.
+- **`central` mode** pulls no policies, so none of this applies to it, and its heartbeat sends no `policyRevision`.
+
 Both modes take the same AuthZEN-shaped request and give the same answer. `local` maps an evaluation through the catalogue exactly as the service does, and its engine is held to the service's conformance corpus.
 
 ## Use
@@ -46,7 +59,7 @@ pep.on_policy_event(&event_payload);
 - **`decide`** may be called from any number of threads at once. Each answer is for the subject and access it was asked about: the Permit cache is keyed by the whole request, subject included. In `central` mode it is a blocking network call; on an async runtime use `decide_async` (the `tokio` feature) or `spawn_blocking`.
 - **A policy change wins over an answer in flight.** A Permit the service answered while `on_policy_event` (or a failed call) was clearing the cache is returned to its caller but not cached, so no later decide is served a Permit from before the change.
 - **The Permit cache is a bounded LRU** of `permitCacheMaxEntries` entries (10,000 by default). A hit makes an entry the most recently used, and an insert over the bound evicts the least recently used; both are O(1). An expired entry is dropped when it is read, and the background worker sweeps out the rest once per `permitCacheMs`.
-- **Pulls never overlap.** The background pull and `pull_now` take turns, so a slow pull can't install an older policy set over a newer one.
+- **Pulls never overlap.** The background pull, an event's pull and `pull_now` take turns, and each one's revision check and install are one step under the same lock, so of two pulls finishing in either order the PEP ends on the newer revision.
 - **`start` and `stop`** may be called from several threads; they take turns, and `status()` is never blocked by a `start` that is waiting for the service.
 - **`reload_key`** may run while tokens are being granted: a token granted to the old key while the key changed is not kept, and is asked for again with the new one.
 - **`on_policy_event`, `set_event_stream` and `status`** are cheap and may be called from any thread, including the host's signal-stream thread.
@@ -98,7 +111,8 @@ docker build --target test .
 - **The engine:** it must match the reference engine on every case of the pinned corpus (`tests/corpus/`, iya-sts's `xacml/pep-corpus` version 1).
 - **The AuthZEN mapping:** held to the table the service and the container PEP are held to (`tests/authzen/`).
 - **Both modes and the control plane:** run against a stub PDP (`tests/central.rs`, `tests/local.rs`).
-- **Concurrency:** `tests/concurrency.rs` (and the `concurrency_` unit tests): parallel decides for different subjects, a policy event during decides, a key reload during a token grant, concurrent pulls, and `start`/`stop` from many threads. The stub serves several requests at once.
+- **Policy revisions:** `tests/revisions.rs`, against the same stub.
+- **Concurrency:** `tests/concurrency.rs` (and the `concurrency_` unit tests): parallel decides for different subjects, a policy event during decides, a key reload during a token grant, concurrent pulls (and pulls answered revisions N and N-1 in either order), and `start`/`stop` from many threads. The stub serves several requests at once.
 
 ## License
 

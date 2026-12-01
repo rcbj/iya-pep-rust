@@ -9,7 +9,8 @@
 //! - a Permit in flight when the policy changes is not cached past the event
 //! - an event during a storm of decides leaves no stale Permit
 //! - a token granted for the old key is not kept after `reload_key`
-//! - two pulls at once never install the older policy set (`local`)
+//! - two pulls at once never install the older policy set (`local`), and
+//!   two pulls answered revisions N and N-1 in either order end on N
 //! - `start` and `stop` from many threads leave a PEP whose `running`
 //!   matches a live worker, and `status` is not blocked by a slow `start`
 //!
@@ -337,5 +338,61 @@ mod local {
         fast.join().unwrap().unwrap();
         assert_eq!(pep.status().sync_token, "p2", "the slower pull installed the older set over the newer one");
         assert!(!pep.decide(&user("alice"), &Access::new("read", "order", "1")).is_permit());
+    }
+
+    /// Two pulls started together on a barrier (a poll and an event's
+    /// pull), answered revisions N and N-1 in either order, always end on
+    /// N: the revision check and the install are one step.
+    #[test]
+    fn concurrency_pulls_answered_revisions_n_and_n_minus_1_end_on_n() {
+        let stub = Stub::start();
+        {
+            let mut s = stub.script.lock().unwrap();
+            let mut row = permit_read(true);
+            row["revision"] = json!(1);
+            s.policies = vec![row];
+            s.policy_token = "r1".into();
+            s.policy_revision = Some(1);
+        }
+        let mut c = PepConfig::new(NAME, Mode::Local, &key_file("conc-revisions"), &stub.base, APP);
+        c.heartbeat_interval_ms = 60_000;
+        let pep = Arc::new(Pep::new(c).unwrap());
+        pep.pull_now().unwrap();
+        let set = |n: u64| {
+            let mut row = permit_read(n.is_multiple_of(2));
+            row["revision"] = json!(n);
+            let token = format!("r{n}");
+            (200, json!({"syncToken": token, "revision": n, "root": "orders", "policies": [row], "withheld": [], "note": ""}), vec![("ETag".to_string(), format!("\"{token}\""))])
+        };
+        for round in 1..=40u64 {
+            let n = 2 * round + 1;
+            {
+                let mut s = stub.script.lock().unwrap();
+                // Whichever pull reaches the stub first is answered first:
+                // the newer set first on even rounds, the older first on odd.
+                if round % 2 == 0 {
+                    s.policy_answers.extend([set(n), set(n - 1)]);
+                } else {
+                    s.policy_answers.extend([set(n - 1), set(n)]);
+                }
+            }
+            let barrier = Arc::new(Barrier::new(2));
+            let pulls: Vec<_> = (0..2)
+                .map(|_| {
+                    let (pep, barrier) = (pep.clone(), barrier.clone());
+                    thread::spawn(move || {
+                        barrier.wait();
+                        pep.pull_now()
+                    })
+                })
+                .collect();
+            for p in pulls {
+                p.join().unwrap().unwrap();
+            }
+            let status = pep.status();
+            assert_eq!(status.sync_token, format!("r{n}"), "round {round}: the older set was installed last");
+            // n is odd: its set denies read, n-1's permits it.
+            assert!(!pep.decide(&user("alice"), &Access::new("read", "order", "1")).is_permit(), "round {round}");
+        }
     }
 }

@@ -92,6 +92,11 @@ pub struct Status {
     pub holds_policy: bool,
     pub policy_count: usize,
     pub sync_token: String,
+    /// `local`: the repository revision of the set held (iya-sts#2352),
+    /// the one it was installed at or a higher one a `304` named since; it
+    /// never goes down. `None` while nothing is held, and from a service
+    /// that sends no revisions.
+    pub policy_revision: Option<u64>,
     pub decisions: u64,
     pub allowed: u64,
     pub refused: u64,
@@ -138,6 +143,12 @@ pub struct Status {
     /// Pulls that brought something new (the rest were `304`).
     pub pulls_changed: u64,
     pub pull_failures: u64,
+    /// Policy sets the service answered that were not installed: older than
+    /// the revision held, or sending a held document at an older revision.
+    pub pulls_refused: u64,
+    /// Pulls the service asked to be made again (`503
+    /// temporarily_unavailable` while it numbers a change).
+    pub pulls_deferred: u64,
     pub heartbeats: u64,
     pub heartbeat_failures: u64,
     pub registrations: u64,
@@ -178,6 +189,8 @@ struct Counters {
     pulls: AtomicU64,
     pulls_changed: AtomicU64,
     pull_failures: AtomicU64,
+    pulls_refused: AtomicU64,
+    pulls_deferred: AtomicU64,
     heartbeats: AtomicU64,
     heartbeat_failures: AtomicU64,
     registrations: AtomicU64,
@@ -186,6 +199,19 @@ struct Counters {
     permit_cache_hits: AtomicU64,
     decision_micros_total: AtomicU64,
     decision_micros_max: AtomicU64,
+}
+
+/// What one pull did, for the worker and the counters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PullDone {
+    /// A new set or catalogue is held.
+    Changed,
+    /// Nothing new (a `304`, a refused older set, or a raised revision).
+    Unchanged,
+    /// `503 temporarily_unavailable`: the held set is kept; the service's
+    /// `Retry-After`, when it gave one. Only `local` pulls policies.
+    #[cfg_attr(not(feature = "local"), allow(dead_code))]
+    Deferred(Option<Duration>),
 }
 
 #[derive(Default)]
@@ -331,7 +357,9 @@ impl Pep {
         self.inner.wake.lock().unwrap_or_else(|e| e.into_inner()).stop = false;
         self.inner.timing.lock().unwrap_or_else(|e| e.into_inner()).started = Some(Instant::now());
         self.inner.register();
-        self.inner.pull();
+        // A deferred first pull is made again by the worker at its first
+        // scheduled pull, or sooner on an event or a stale heartbeat.
+        let _ = self.inner.pull();
         let inner = Arc::clone(&self.inner);
         let handle = std::thread::Builder::new()
             .name(format!("iya-pep {}", self.inner.config.name))
@@ -413,6 +441,8 @@ impl Pep {
 
     /// Pulls now and waits for it (`local`). For a host that wants the
     /// policy before it serves its first request.
+    /// A `503 temporarily_unavailable` (the service is numbering a change)
+    /// keeps the set held and is not an error.
     pub fn pull_now(&self) -> Result<(), PepError> {
         self.inner.pull_counted().map(|_| ())
     }
@@ -421,12 +451,12 @@ impl Pep {
         let inner = &self.inner;
         let c = &inner.counters;
         #[cfg(feature = "local")]
-        let (holds_policy, policy_count, sync_token) = match inner.held.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            Some(h) => (true, h.policies.len(), h.policy_token.clone()),
-            None => (false, 0, String::new()),
+        let (holds_policy, policy_count, sync_token, policy_revision) = match inner.held.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            Some(h) => (true, h.policies.len(), h.policy_token.clone(), h.revision),
+            None => (false, 0, String::new(), None),
         };
         #[cfg(not(feature = "local"))]
-        let (holds_policy, policy_count, sync_token) = (false, 0, String::new());
+        let (holds_policy, policy_count, sync_token, policy_revision) = (false, 0, String::new(), None);
         let (catalogue_token, catalogue_subject_properties) = inner.catalogue_held();
         let running = self.worker.lock().unwrap_or_else(|e| e.into_inner()).is_some();
         let t = inner.timing.lock().unwrap_or_else(|e| e.into_inner());
@@ -444,6 +474,7 @@ impl Pep {
             holds_policy,
             policy_count,
             sync_token,
+            policy_revision,
             decisions: c.decisions.load(Ordering::Relaxed),
             allowed: c.allowed.load(Ordering::Relaxed),
             refused: c.refused.load(Ordering::Relaxed),
@@ -467,6 +498,8 @@ impl Pep {
             pulls: c.pulls.load(Ordering::Relaxed),
             pulls_changed: c.pulls_changed.load(Ordering::Relaxed),
             pull_failures: c.pull_failures.load(Ordering::Relaxed),
+            pulls_refused: c.pulls_refused.load(Ordering::Relaxed),
+            pulls_deferred: c.pulls_deferred.load(Ordering::Relaxed),
             heartbeats: c.heartbeats.load(Ordering::Relaxed),
             heartbeat_failures: c.heartbeat_failures.load(Ordering::Relaxed),
             registrations: c.registrations.load(Ordering::Relaxed),
@@ -593,9 +626,18 @@ impl Inner {
         let c = &self.counters;
         let mut body = self.identity();
         #[cfg(feature = "local")]
-        if let Some(h) = self.held.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            body["syncToken"] = json!(h.policy_token);
-            body["policyCount"] = json!(h.policies.len());
+        if self.config.mode == Mode::Local {
+            let held = self.held.read().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(h) = held.as_ref() {
+                body["syncToken"] = json!(h.policy_token);
+                body["policyCount"] = json!(h.policies.len());
+            }
+            // The revision held, on every heartbeat: with it the service
+            // counts the PEP current only while it holds the current
+            // revision as well as the current token. `null` (nothing held,
+            // or a service that sends no revisions) clears it, so the PEP
+            // is current by its token alone, as before revisions.
+            body["policyRevision"] = json!(held.as_ref().and_then(|h| h.revision));
         }
         body["decisions"] = json!(c.decisions.load(Ordering::Relaxed));
         body["allowed"] = json!(c.allowed.load(Ordering::Relaxed));
@@ -634,18 +676,43 @@ impl Inner {
 
     /// `local`: the policies and the catalogue. `central`: the catalogue
     /// alone, for the subject properties it declares.
-    /// Returns whether anything new is held.
-    fn pull_result(&self) -> Result<bool, PepError> {
+    ///
+    /// **The revision check and the install are one step.** The gate is
+    /// held from reading what is held, through the pull and its check
+    /// against that (`local::pull`), to the install, so of two pulls
+    /// finishing in either order (a poll and an event's pull) the PEP ends
+    /// on the newer set.
+    fn pull_result(&self) -> Result<PullDone, PepError> {
         let _gate = self.pull_gate.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(feature = "local")]
         if self.config.mode == Mode::Local {
+            use crate::local::{Pulled, Refused};
             let current = self.held.read().unwrap_or_else(|e| e.into_inner()).clone();
-            let (_, fresh) = crate::local::pull(&self.credential, self.base(), &self.config.name, current.as_ref())?;
-            let changed = fresh.is_some();
-            if let Some(fresh) = fresh {
+            let pull = crate::local::pull(&self.credential, self.base(), &self.config.name, current.as_ref())?;
+            match &pull.refused {
+                Some(why @ Refused::OlderDocument { .. }) => {
+                    self.counters.pulls_refused.fetch_add(1, Ordering::Relaxed);
+                    self.note("revision", &why.to_string());
+                }
+                Some(Refused::Older { .. }) => {
+                    // A node a moment behind answered: expected, not a
+                    // problem to report.
+                    self.counters.pulls_refused.fetch_add(1, Ordering::Relaxed);
+                }
+                None => {}
+            }
+            let installed_set = pull.pulled == Pulled::Changed && pull.refused.is_none();
+            if let Some(fresh) = pull.fresh {
                 *self.held.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(fresh));
             }
-            return Ok(changed);
+            if installed_set {
+                self.note("revision", "");
+            }
+            return Ok(match pull.pulled {
+                Pulled::Changed => PullDone::Changed,
+                Pulled::Unchanged | Pulled::Raised => PullDone::Unchanged,
+                Pulled::Deferred(after) => PullDone::Deferred(after),
+            });
         }
         let token = self.subject_roots.read().unwrap_or_else(|e| e.into_inner()).0.clone();
         let fresh = crate::decision::pull_subject_roots(&self.credential, self.base(), &token)?;
@@ -653,19 +720,22 @@ impl Inner {
         if let Some(fresh) = fresh {
             *self.subject_roots.write().unwrap_or_else(|e| e.into_inner()) = (fresh.0, Arc::new(fresh.1));
         }
-        Ok(changed)
+        Ok(if changed { PullDone::Changed } else { PullDone::Unchanged })
     }
 
     /// `pull_result`, counted and timed for `Status`.
-    fn pull_counted(&self) -> Result<bool, PepError> {
+    fn pull_counted(&self) -> Result<PullDone, PepError> {
         let result = self.pull_result();
         let now = Instant::now();
         match &result {
-            Ok(changed) => {
+            Ok(PullDone::Deferred(_)) => {
+                self.counters.pulls_deferred.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(done) => {
                 self.counters.pulls.fetch_add(1, Ordering::Relaxed);
                 let mut t = self.timing.lock().unwrap_or_else(|e| e.into_inner());
                 t.last_pull = Some(now);
-                if *changed {
+                if *done == PullDone::Changed {
                     self.counters.pulls_changed.fetch_add(1, Ordering::Relaxed);
                     t.last_change = Some(now);
                 }
@@ -677,10 +747,20 @@ impl Inner {
         result
     }
 
-    fn pull(&self) {
+    /// One pull, its problem noted. Returns when the service asked for the
+    /// pull to be made again (`503 temporarily_unavailable` with
+    /// `Retry-After`), which is not a problem: the held set is kept.
+    fn pull(&self) -> Option<Duration> {
         match self.pull_counted() {
-            Ok(_) => self.note("pull", ""),
-            Err(err) => self.note("pull", &format!("the pull: {err}")),
+            Ok(PullDone::Deferred(after)) => after,
+            Ok(_) => {
+                self.note("pull", "");
+                None
+            }
+            Err(err) => {
+                self.note("pull", &format!("the pull: {err}"));
+                None
+            }
         }
     }
 
@@ -738,8 +818,14 @@ impl Inner {
                 pull_due |= self.heartbeat();
             }
             if pull_due {
-                next_pull = Instant::now() + self.poll_period();
-                self.pull();
+                let period = self.poll_period();
+                next_pull = Instant::now() + period;
+                // The service is numbering a change: ask again after its
+                // `Retry-After` when that is sooner than the next scheduled
+                // pull, and never sooner than a tick.
+                if let Some(after) = self.pull() {
+                    next_pull = Instant::now() + after.clamp(TICK, period.max(TICK));
+                }
             }
             if now >= next_records {
                 next_records = now + RECORDS_INTERVAL;
