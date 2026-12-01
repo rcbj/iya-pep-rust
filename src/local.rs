@@ -64,6 +64,11 @@ pub enum Pulled {
     /// Nothing new is held, but a `304` named a higher revision, which the
     /// set held is at from now on.
     Raised,
+    /// Nothing new is held, but `LOWERED_AGREEMENT` consecutive `304`s named
+    /// the same LOWER revision for the set held: the service's repository
+    /// went back (a restore, a memory store restarted) with the same
+    /// policies, and the set held is at that revision from now on.
+    Lowered,
     /// The service is still numbering a change (`503
     /// temporarily_unavailable`): the held set is kept, and the service asks
     /// for the pull again after `Retry-After`, when it said.
@@ -89,6 +94,71 @@ impl std::fmt::Display for Refused {
                 write!(f, "a policy set was not installed: its policy {name} is at revision {offered}, older than the {held} held")
             }
         }
+    }
+}
+
+/// HOW MANY CONSECUTIVE ANSWERS MUST NAME THE SAME LOWER REVISION, under the
+/// same token, before the PEP believes the service's repository went back.
+///
+/// Two real events lower the revision legitimately: the service's store is
+/// restored from a backup (the counter goes back with the policies), or a
+/// service on a memory store restarts and numbers from 1 again. Refusing
+/// every lower answer forever would leave the PEP enforcing the policies of
+/// before the restore, or reading "not current" on every heartbeat, until
+/// the process restarts. But two pulls answered by two nodes a moment apart
+/// give at most ONE stale answer: the next answer from either node is at
+/// least as new as what was installed, and any such answer, or any install,
+/// ends the run. A service that went back gives the same lower answer on
+/// every poll. Three is the smallest count that a single stale answer, and
+/// a lagging node's second, cannot reach, and it costs a restored service
+/// three poll intervals. (The same constant as the iya-sts container PEP's,
+/// rcbj/iya-sts#2360.)
+pub const LOWERED_AGREEMENT: u32 = 3;
+
+/// Which kind of answer a run of lower revisions is made of: a `200` whose
+/// set was refused, or a `304` whose `Policy-Revision` is below the one
+/// held. The two never count towards one another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LowerKind {
+    Set,
+    Unchanged,
+}
+
+/// The run of consecutive answers that named the same lower revision under
+/// the same token. `Pep` keeps one, and reads and writes it only while it
+/// holds its pull gate, so the counting and the adopting are made in the
+/// same step as the revision check and the install.
+#[derive(Debug, Default)]
+pub struct LowerRun {
+    /// The kind, the answer's top-level revision (`None` for a set that sent
+    /// none and was refused on a document), its token (for a `304`, the one
+    /// held, which it was asked about), and how many have agreed.
+    run: Option<(LowerKind, Option<u64>, String, u32)>,
+}
+
+impl LowerRun {
+    /// Counts an answer naming a lower revision, and answers how many
+    /// consecutive answers have now agreed on it. A new run is logged ONCE,
+    /// at warn, when it begins; not on every poll.
+    fn note(&mut self, kind: LowerKind, revision: Option<u64>, token: &str, why: &str) -> u32 {
+        if let Some((k, r, t, count)) = self.run.as_mut() {
+            if *k == kind && *r == revision && t == token {
+                *count += 1;
+                return *count;
+            }
+        }
+        self.run = Some((kind, revision, token.to_string(), 1));
+        log::warn!(
+            "{why}; the set held is kept. A node a moment behind answers this once, while a service whose repository went back \
+             (restored from a backup, or a memory store restarted) answers it every time, so after {LOWERED_AGREEMENT} agreeing \
+             answers it is adopted."
+        );
+        1
+    }
+
+    /// An answer that does not agree, or an install, ends the run.
+    fn clear(&mut self) {
+        self.run = None;
     }
 }
 
@@ -131,12 +201,20 @@ fn retry_after(text: &str) -> Option<Duration> {
 /// (a description, an orphan mark), so a set at the revision held under a
 /// new token is installed and its token adopted. A service that sends no
 /// revision, or a set held without one, is followed by its token alone, as
-/// before revisions.
+/// before revisions. The document check is made whenever the set sends
+/// document revisions, even with no top-level one.
+///
+/// Two answers at the same revision under different tokens can't be told
+/// apart by when the service issued them, so the one installed later is
+/// kept; if that is the older token, the next pull sends it as
+/// `If-None-Match` and the service answers the current set, which is
+/// installed at the same revision.
 pub fn admit(held: Option<&Held>, revision: Option<u64>, documents: &HashMap<String, u64>) -> Result<(), Refused> {
-    let (Some(held), Some(offered)) = (held, revision) else { return Ok(()) };
-    let Some(current) = held.revision else { return Ok(()) };
-    if offered < current {
-        return Err(Refused::Older { held: current, offered });
+    let Some(held) = held else { return Ok(()) };
+    if let (Some(current), Some(offered)) = (held.revision, revision) {
+        if offered < current {
+            return Err(Refused::Older { held: current, offered });
+        }
     }
     for (name, offered) in documents {
         if let Some(&kept) = held.documents.get(name) {
@@ -155,7 +233,17 @@ pub fn admit(held: Option<&Held>, revision: Option<u64>, documents: &HashMap<Str
 /// what it passes until it has installed what comes back: `Pep`'s pull gate
 /// is held across the whole pull and the install, so a pull finishing
 /// later can never install a set older than the one an earlier pull did.
-pub fn pull(credential: &Credential, base: &str, name: &str, held: Option<&Arc<Held>>) -> Result<Pull, PepError> {
+/// `run` is counted under the same gate (`LowerRun`).
+///
+/// **A full pull is authoritative.** The first pull, sent with no token,
+/// installs whatever the service answers, at its revision. **A service
+/// whose repository went back** (restored from a backup, or a memory store
+/// restarted) is followed after `LOWERED_AGREEMENT` consecutive answers
+/// agree on the same lower revision and token: its set is installed and
+/// its revisions REPLACE those held, or for a `304` the revision held is
+/// lowered to the one it names. Until then, and for any single stale
+/// answer, the set held is kept.
+pub fn pull(credential: &Credential, base: &str, name: &str, held: Option<&Arc<Held>>, run: &mut LowerRun) -> Result<Pull, PepError> {
     let policies_url = format!("{base}/xacml/pep/policies?scope=bound-application&pep={}", url::form_urlencoded::byte_serialize(name.as_bytes()).collect::<String>());
     let catalogue_url = format!("{base}/xacml/pep/authzen-catalogue");
     let etag = |token: Option<&str>| token.filter(|t| !t.is_empty()).map(|t| vec![("If-None-Match", quoted(t))]).unwrap_or_default();
@@ -165,30 +253,62 @@ pub fn pull(credential: &Credential, base: &str, name: &str, held: Option<&Arc<H
     let told = header_revision(&answer.policy_revision);
     let mut refused = None;
     // A `304` naming a higher revision than the one held: the same set,
-    // now known to be current at that revision. Never lowered.
+    // now known to be current at that revision. Raised at once.
     let mut raised = None;
-    let policies = match answer.status {
-        304 if held.is_some() => {
-            raised = told.filter(|told| held_revision.is_none_or(|current| *told > current));
+    // A `304` naming a LOWER revision, on the `LOWERED_AGREEMENT`th
+    // consecutive answer to do so: the same set, and the service went back.
+    let mut lowered = None;
+    // A set refused for a lower revision, installed all the same because
+    // enough answers agreed on it: what it was refused for, for the log.
+    let mut adopted = None;
+    let policies = match (answer.status, held) {
+        (304, Some(h)) => {
+            match (told, held_revision) {
+                (Some(told), Some(current)) if told < current => {
+                    let why = format!(
+                        "the service answered 304 for the policy set held at revision {current} (token {}) and named revision {told}, lower than the one held",
+                        h.policy_token
+                    );
+                    if run.note(LowerKind::Unchanged, Some(told), &h.policy_token, &why) >= LOWERED_AGREEMENT {
+                        lowered = Some(told);
+                    }
+                }
+                (Some(told), current) => {
+                    run.clear();
+                    raised = Some(told).filter(|told| current.is_none_or(|current| *told > current));
+                }
+                (None, _) => run.clear(),
+            }
             None
         }
-        200 => {
+        (200, _) => {
             let json = answer.json().ok_or_else(|| PepError::new("policy", "the policy pull is not JSON"))?;
             let token = json["syncToken"].as_str().map(str::to_string).unwrap_or_else(|| unquote(&answer.etag));
             let revision = revision_of(&json["revision"]).or(told);
             let documents = document_revisions(&json);
             match admit(held.map(|h| h.as_ref()), revision, &documents) {
-                Ok(()) => Some((rows(&json)?, token, revision, documents)),
+                Ok(()) => {
+                    run.clear();
+                    Some((rows(&json)?, token, revision, documents))
+                }
                 Err(why) => {
-                    refused = Some(why);
-                    None
+                    let agreed = run.note(LowerKind::Set, revision, &token, &format!("{why} (token {token})"));
+                    if agreed >= LOWERED_AGREEMENT {
+                        adopted = Some(why);
+                        Some((rows(&json)?, token, revision, documents))
+                    } else {
+                        refused = Some(why);
+                        None
+                    }
                 }
             }
         }
-        503 if answer.json().is_some_and(|j| j["error"] == "temporarily_unavailable") => {
+        (503, _) if answer.json().is_some_and(|j| j["error"] == "temporarily_unavailable") => {
+            // Not an answer about revisions: a run of lower ones is neither
+            // continued nor ended by it.
             return Ok(Pull { pulled: Pulled::Deferred(retry_after(&answer.retry_after)), fresh: None, refused: None });
         }
-        status => return Err(refusal("the policy pull", status, &answer.body)),
+        (status, _) => return Err(refusal("the policy pull", status, &answer.body)),
     };
 
     let answer = credential.call(Audience::Pep, "GET", &catalogue_url, "application/json", &etag(held.map(|h| h.catalogue_token.as_str())), None)?;
@@ -203,8 +323,15 @@ pub fn pull(credential: &Credential, base: &str, name: &str, held: Option<&Arc<H
         status => return Err(refusal("the catalogue pull", status, &answer.body)),
     };
 
+    // The documents of a set kept at a lowered revision: one held above it
+    // was numbered by the history the service lost.
+    let kept_documents = |h: &Held| match lowered {
+        Some(floor) => h.documents.iter().filter(|(_, r)| **r <= floor).map(|(n, r)| (n.clone(), *r)).collect(),
+        None => h.documents.clone(),
+    };
+
     if policies.is_none() && catalogue.is_none() {
-        let fresh = match (raised, held) {
+        let fresh = match (raised.or(lowered), held) {
             (Some(revision), Some(h)) => Some(Held {
                 policies: h.policies.clone(),
                 catalogue: h.catalogue.clone(),
@@ -212,11 +339,18 @@ pub fn pull(credential: &Credential, base: &str, name: &str, held: Option<&Arc<H
                 catalogue_token: h.catalogue_token.clone(),
                 subject_designators: h.subject_designators.clone(),
                 revision: Some(revision),
-                documents: h.documents.clone(),
+                documents: kept_documents(h),
             }),
             _ => None,
         };
-        let pulled = if fresh.is_some() { Pulled::Raised } else { Pulled::Unchanged };
+        let pulled = match (&fresh, lowered) {
+            (None, _) => Pulled::Unchanged,
+            (Some(_), Some(_)) => Pulled::Lowered,
+            (Some(_), None) => Pulled::Raised,
+        };
+        if let (Some(_), Some(revision)) = (&fresh, lowered) {
+            adopted_lowered(run, held_revision, Some(revision), held.map(|h| h.policy_token.as_str()).unwrap_or(""));
+        }
         return Ok(Pull { pulled, fresh, refused });
     }
     let (compiled, policy_token, revision, documents) = match policies {
@@ -224,10 +358,10 @@ pub fn pull(credential: &Credential, base: &str, name: &str, held: Option<&Arc<H
             (Arc::new(Policies::compile(&rows).map_err(|e| PepError::new("policy", format!("the pulled set does not compile: {e}")))?), token, revision, documents)
         }
         // Only the catalogue changed: the compiled set is kept as it is,
-        // at its revision or the higher one a `304` named.
+        // at its revision or the one a `304` named.
         None => {
             let h = held.expect("a 304 or a refusal only with a held set");
-            (h.policies.clone(), h.policy_token.clone(), raised.or(h.revision), h.documents.clone())
+            (h.policies.clone(), h.policy_token.clone(), raised.or(lowered).or(h.revision), kept_documents(h))
         }
     };
     let (catalogue, catalogue_token) = match catalogue {
@@ -237,8 +371,23 @@ pub fn pull(credential: &Credential, base: &str, name: &str, held: Option<&Arc<H
             (h.catalogue.clone(), h.catalogue_token.clone())
         }
     };
+    if let Some(why) = &adopted {
+        log::warn!("{why}, but {LOWERED_AGREEMENT} consecutive answers agreed on it, so it was installed (token {policy_token}): the service's policy repository went back (a restore from a backup, or a memory store restarted)");
+        run.clear();
+    } else if lowered.is_some() {
+        adopted_lowered(run, held_revision, revision, &policy_token);
+    }
     let subject_designators = compiled.designators(ACCESS_SUBJECT);
     Ok(Pull { pulled: Pulled::Changed, fresh: Some(Held { policies: compiled, catalogue, policy_token, catalogue_token, subject_designators, revision, documents }), refused })
+}
+
+/// A `304`'s lower revision adopted: said once, at warn, and the run ended.
+fn adopted_lowered(run: &mut LowerRun, from: Option<u64>, to: Option<u64>, token: &str) {
+    let (from, to) = (from.map(|r| r.to_string()).unwrap_or_default(), to.map(|r| r.to_string()).unwrap_or_default());
+    log::warn!(
+        "{LOWERED_AGREEMENT} consecutive 304 answers named revision {to} for the policy set held at revision {from} (token {token}): the service's policy repository went back (a restore from a backup, or a memory store restarted), and the set held is at revision {to} from now on"
+    );
+    run.clear();
 }
 
 /// Each row's revision, by its name in the repository (the policy id when a

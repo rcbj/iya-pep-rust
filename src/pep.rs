@@ -206,7 +206,8 @@ struct Counters {
 enum PullDone {
     /// A new set or catalogue is held.
     Changed,
-    /// Nothing new (a `304`, a refused older set, or a raised revision).
+    /// Nothing new (a `304`, a refused older set, or a raised or lowered
+    /// revision).
     Unchanged,
     /// `503 temporarily_unavailable`: the held set is kept; the service's
     /// `Retry-After`, when it gave one. Only `local` pulls policies.
@@ -243,6 +244,12 @@ pub(crate) struct Inner {
     /// `pull_now`) never run at once and the slower cannot install an older
     /// set over the newer one.
     pull_gate: Mutex<()>,
+    /// `local`: the run of consecutive answers naming the same lower
+    /// revision (`local::LowerRun`). Locked only while `pull_gate` is held,
+    /// so it is counted, and a lower revision adopted, in the same step as
+    /// the revision check and the install.
+    #[cfg(feature = "local")]
+    lower_run: Mutex<crate::local::LowerRun>,
     /// `central`: set when a call to the service fails (an evaluation that
     /// could not be made or answered, or a failed heartbeat), cleared by the
     /// next evaluation the service answers. While set, no cached Permit is
@@ -315,6 +322,8 @@ impl Pep {
                 permits: Mutex::new(PermitCache::new(config.permit_cache_max_entries, Duration::from_millis(config.permit_cache_ms))),
                 permit_epoch: AtomicU64::new(0),
                 pull_gate: Mutex::new(()),
+                #[cfg(feature = "local")]
+                lower_run: Mutex::new(crate::local::LowerRun::default()),
                 service_failing: AtomicBool::new(false),
                 subject_roots: RwLock::new((String::new(), Arc::new(HashSet::new()))),
                 identity: RwLock::new(String::new()),
@@ -688,15 +697,17 @@ impl Inner {
         if self.config.mode == Mode::Local {
             use crate::local::{Pulled, Refused};
             let current = self.held.read().unwrap_or_else(|e| e.into_inner()).clone();
-            let pull = crate::local::pull(&self.credential, self.base(), &self.config.name, current.as_ref())?;
+            let mut run = self.lower_run.lock().unwrap_or_else(|e| e.into_inner());
+            let pull = crate::local::pull(&self.credential, self.base(), &self.config.name, current.as_ref(), &mut run)?;
             match &pull.refused {
                 Some(why @ Refused::OlderDocument { .. }) => {
                     self.counters.pulls_refused.fetch_add(1, Ordering::Relaxed);
                     self.note("revision", &why.to_string());
                 }
                 Some(Refused::Older { .. }) => {
-                    // A node a moment behind answered: expected, not a
-                    // problem to report.
+                    // A node a moment behind answered, or one of the
+                    // agreeing answers of a service that went back: not a
+                    // problem to report (`local::LowerRun` logs the run).
                     self.counters.pulls_refused.fetch_add(1, Ordering::Relaxed);
                 }
                 None => {}
@@ -710,7 +721,7 @@ impl Inner {
             }
             return Ok(match pull.pulled {
                 Pulled::Changed => PullDone::Changed,
-                Pulled::Unchanged | Pulled::Raised => PullDone::Unchanged,
+                Pulled::Unchanged | Pulled::Raised | Pulled::Lowered => PullDone::Unchanged,
                 Pulled::Deferred(after) => PullDone::Deferred(after),
             });
         }
