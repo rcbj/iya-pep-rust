@@ -9,9 +9,11 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use p256::ecdsa::signature::Signer;
 use p256::pkcs8::DecodePrivateKey as _;
+use rand::Rng;
 use rsa::pkcs1::DecodeRsaPrivateKey;
 use rsa::signature::{RandomizedSigner, SignatureEncoding};
 use rsa::traits::PublicKeyParts;
+use rsa::PrivateKey;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -53,14 +55,14 @@ impl SigningKey {
         if let Ok(secret) = p256::SecretKey::from_sec1_pem(pem) {
             return Ok(Self::ec(p256::ecdsa::SigningKey::from(secret)));
         }
-        let rsa = <rsa::RsaPrivateKey as rsa::pkcs8::DecodePrivateKey>::from_pkcs8_pem(pem).or_else(|_| rsa::RsaPrivateKey::from_pkcs1_pem(pem));
+        let rsa = <PrivateKey as rsa::pkcs8::DecodePrivateKey>::from_pkcs8_pem(pem).or_else(|_| PrivateKey::from_pkcs1_pem(pem));
         if let Ok(key) = rsa {
-            let bits = key.size() * 8;
+            let bits = key.n().bit_width_vartime() as usize;
             if bits < MIN_RSA_BITS {
                 return Err(PepError::new("config", format!("the assertion key is RSA of {bits} bits; at least {MIN_RSA_BITS} are required")));
             }
-            let n = b64url(&key.n().to_bytes_be());
-            let e = b64url(&key.e().to_bytes_be());
+            let n = b64url(&key.n().to_be_bytes_trimmed_vartime());
+            let e = b64url(&key.e().to_be_bytes_trimmed_vartime());
             let canonical = format!("{{\"e\":\"{e}\",\"kty\":\"RSA\",\"n\":\"{n}\"}}");
             return Ok(Self {
                 inner: Inner::Rsa(Box::new(rsa::pkcs1v15::SigningKey::<Sha256>::new(key))),
@@ -113,7 +115,7 @@ impl SigningKey {
                 let sig: p256::ecdsa::Signature = key.sign(input.as_bytes());
                 sig.to_bytes().to_vec()
             }
-            Inner::Rsa(key) => key.sign_with_rng(&mut rand::thread_rng(), input.as_bytes()).to_vec(),
+            Inner::Rsa(key) => key.sign_with_rng(&mut rand::rng(), input.as_bytes()).to_vec(),
         };
         format!("{input}.{}", b64url(&signature))
     }
@@ -143,9 +145,8 @@ pub fn pem_thumbprint(pem: &str) -> Option<String> {
 
 /// 128 random bits as hex, for a `jti`.
 pub fn random_id() -> String {
-    use rand::RngCore;
     let mut bytes = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    rand::rng().fill_bytes(&mut bytes);
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -183,7 +184,7 @@ pub(crate) mod tests {
     #[test]
     fn a_small_rsa_key_and_garbage_are_refused() {
         use rsa::pkcs8::EncodePrivateKey;
-        let small = rsa::RsaPrivateKey::new(&mut rand::thread_rng(), 1024).unwrap();
+        let small = PrivateKey::new(&mut rand::rng(), 1024).unwrap();
         let pem = small.to_pkcs8_pem(Default::default()).unwrap();
         let err = SigningKey::from_pem(&pem).unwrap_err();
         assert!(err.message.contains("1024"), "{err}");
@@ -193,7 +194,7 @@ pub(crate) mod tests {
     #[test]
     fn an_rsa_key_signs_rs256_and_has_a_stable_thumbprint() {
         use rsa::pkcs8::EncodePrivateKey;
-        let key = rsa::RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap();
+        let key = PrivateKey::new(&mut rand::rng(), 2048).unwrap();
         let pem = key.to_pkcs8_pem(Default::default()).unwrap();
         let loaded = SigningKey::from_pem(&pem).unwrap();
         assert_eq!(loaded.alg(), "RS256");
