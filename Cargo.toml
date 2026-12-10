@@ -28,14 +28,17 @@ url = "2"
 regex = { version = "1", optional = true, default-features = false, features = ["std", "unicode"] }
 roxmltree = { version = "0.21", optional = true }
 tokio = { version = "1", features = ["rt"], optional = true }
-# The `rustls` TLS backend.
-rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
+# The `rustls` TLS backend, on the aws-lc-rs provider: rustls 0.23.48
+# deprecated its ring provider for lacking post-quantum key exchange, and
+# aws-lc-rs offers X25519MLKEM768 first (`prefer-post-quantum`).
+rustls = { version = "0.23.48", optional = true, default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 rustls-pki-types = { version = "1.9", optional = true, features = ["std"] }
 webpki-roots = { version = "1.0", optional = true }
 
 [features]
 # One TLS backend. `native-tls` (OpenSSL on Linux) uses the platform's trust
-# store; `rustls` uses webpki's roots and links no OpenSSL, for a host that
+# store; `rustls` uses webpki's roots and links no OpenSSL (its crypto is
+# aws-lc-rs, with post-quantum hybrid key exchange), for a host that
 # already uses rustls. Either way `tlsCa` is added to those roots. With both
 # on, rustls is used.
 default = ["native-tls"]
