@@ -167,7 +167,10 @@ fn tls(builder: ureq::AgentBuilder, ca: &str) -> Result<ureq::AgentBuilder, PepE
             return Err(PepError::new("config", "tlsCa holds no PEM certificate"));
         }
     }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    // aws-lc-rs rather than ring: ring's provider is deprecated (rustls
+    // 0.23.48) for offering no post-quantum key exchange; this one offers
+    // X25519MLKEM768 first and the classical groups after it.
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|err| PepError::new("config", format!("TLS: {err}")))?
