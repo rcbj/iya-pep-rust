@@ -12,7 +12,7 @@ keywords = ["xacml", "pep", "authzen", "authorization"]
 categories = ["authentication"]
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 # The `log` facade, as ureq already uses it: the host's logger, if it set
 # one, hears the warnings (a lower policy revision refused, then adopted).
 log = "0.4"
@@ -26,7 +26,7 @@ ureq = { version = "2.12", default-features = false }
 url = "2"
 # The engine's, under `local`.
 regex = { version = "1", optional = true, default-features = false, features = ["std", "unicode"] }
-roxmltree = { version = "0.20", optional = true }
+roxmltree = { version = "0.21", optional = true }
 tokio = { version = "1", features = ["rt"], optional = true }
 # The `rustls` TLS backend.
 rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
