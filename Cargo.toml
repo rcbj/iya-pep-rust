@@ -1,6 +1,6 @@
 [package]
 name = "iya-pep"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 authors = ["rcbjBlueMars <9321971+rcbjBlueMars@users.noreply.github.com>"]
@@ -16,34 +16,46 @@ base64 = "0.23"
 # The `log` facade, as ureq already uses it: the host's logger, if it set
 # one, hears the warnings (a lower policy revision refused, then adopted).
 log = "0.4"
+# The opt-in `native-tls` backend (OpenSSL on Linux).
 native-tls = { version = "0.2", optional = true }
 p256 = { version = "0.14", features = ["ecdsa", "pem", "getrandom"] }
 rand = "0.10"
 rsa = { version = "0.10", features = ["pkcs1v15"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.11"
-ureq = { version = "2.12", default-features = false }
+# HTTP on ureq 3 with no TLS stack of its own chosen: the features below
+# name it (src/http.rs).
+ureq = { version = "3.6", default-features = false }
 url = "2"
 # The engine's, under `local`.
 regex = { version = "1", optional = true, default-features = false, features = ["std", "unicode"] }
 roxmltree = { version = "0.21", optional = true }
 tokio = { version = "1", features = ["rt"], optional = true }
-# The `rustls` TLS backend, on the aws-lc-rs provider: rustls 0.23.48
-# deprecated its ring provider for lacking post-quantum key exchange, and
-# aws-lc-rs offers X25519MLKEM768 first (`prefer-post-quantum`).
-rustls = { version = "0.23.48", optional = true, default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
-rustls-pki-types = { version = "1.9", optional = true, features = ["std"] }
-webpki-roots = { version = "1.0", optional = true }
+# TLS on rustls with aws-lc-rs, named on every configuration
+# (src/tlsprovider.rs), offering X25519MLKEM768 first, as the Rust
+# authentication libraries do; building aws-lc-rs needs a C compiler (and
+# cmake on some platforms).
+rustls = { version = "0.23.49", optional = true, default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+# The operating system's trust store, for `rustls-native-roots` (the
+# default) and for `native-tls` with `tlsCa`.
+rustls-native-certs = { version = "0.8", optional = true }
+# webpki's roots as certificates, for `rustls`.
+webpki-root-certs = { version = "1.0", optional = true }
 
 [features]
-# One TLS backend. `native-tls` (OpenSSL on Linux) uses the platform's trust
-# store; `rustls` uses webpki's roots and links no OpenSSL (its crypto is
-# aws-lc-rs, with post-quantum hybrid key exchange), for a host that
-# already uses rustls. Either way `tlsCa` is added to those roots. With both
-# on, rustls is used.
-default = ["native-tls"]
-native-tls = ["dep:native-tls", "ureq/native-tls"]
-rustls = ["dep:rustls", "dep:rustls-pki-types", "dep:webpki-roots", "ureq/tls"]
+# The TLS backend. `tlsCa` is added to its roots in every case.
+#
+# - `rustls-native-roots` (the default): rustls on aws-lc-rs, trusting the
+#   operating system's store, as `native-tls` did when it was the default.
+#   No OpenSSL, native-tls or ring.
+# - `rustls`: the same rustls, trusting webpki's roots (Mozilla's), for a
+#   host with no trust store. With `rustls-native-roots` as well, both sets.
+# - `native-tls` (OpenSSL on Linux): the platform's TLS, opt-in, with
+#   `default-features = false`. With a rustls feature on too, rustls is used.
+default = ["rustls-native-roots"]
+rustls-native-roots = ["dep:rustls", "dep:rustls-native-certs", "ureq/rustls-no-provider"]
+rustls = ["dep:rustls", "dep:webpki-root-certs", "ureq/rustls-no-provider"]
+native-tls = ["dep:native-tls", "dep:rustls-native-certs", "ureq/native-tls-no-default"]
 # The local PDP: the XACML engine and the policy pull. Without it, only
 # `central` mode (AuthZEN at the service) is compiled.
 local = ["dep:regex", "dep:roxmltree"]

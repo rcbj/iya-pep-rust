@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
 // SPDX-License-Identifier: MIT
 
-//! `tlsCa` under whichever TLS backend this build has (`native-tls`, the
-//! default, or `rustls`): a real trust anchor is taken, text that is not a
+//! `tlsCa` under whichever TLS backend this build has (`rustls-native-roots`,
+//! the default, `rustls` or `native-tls`): a real trust anchor is taken, text that is not a
 //! certificate is refused at construction, before anything is dialled.
 //! `tests/data/isrg-root-x1.pem` and `isrg-root-x2.pem` are Let's Encrypt's
 //! public ISRG Root X1 and X2.

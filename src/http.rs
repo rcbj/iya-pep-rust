@@ -5,7 +5,6 @@
 //! process proxy environment is ignored, as in the authentication libraries.
 
 use std::io::Read;
-#[allow(unused_imports)]
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -55,38 +54,62 @@ pub struct Client {
 }
 
 impl Client {
-    /// `ca` is PEM trust anchors added to the backend's roots (the
-    /// platform's under `native-tls`, webpki's under `rustls`), or empty.
+    /// `ca` is PEM trust anchors added to the backend's roots, or empty.
+    /// Under `rustls-native-roots` (the default) and `native-tls` those are
+    /// the operating system's; under `rustls`, webpki's; with both rustls
+    /// features, both sets.
     pub fn new(ca: &str, timeout: Duration) -> Result<Self, PepError> {
-        let builder = ureq::AgentBuilder::new().timeout(timeout).redirects(0).try_proxy_from_env(false).user_agent(USER_AGENT);
-        Ok(Self { agent: tls(builder, ca)?.build() })
+        let config = ureq::Agent::config_builder()
+            .timeout_global(Some(timeout))
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .proxy(None)
+            .allow_non_standard_methods(true)
+            .user_agent(USER_AGENT)
+            .tls_config(tls(ca)?)
+            .build();
+        Ok(Self { agent: config.into() })
     }
 
     /// Sends one request. Any status is an `Answer`; only a transport
     /// failure is an error.
     pub fn send(&self, method: &str, url: &str, headers: &[(&str, String)], body: Option<Body<'_>>) -> Result<Answer, PepError> {
-        let mut req = self.agent.request(method, url);
+        let transport = |err: &dyn std::fmt::Display| PepError::new("transport", format!("{url}: {err}"));
+        // The url crate's serialization (percent-encoded, IDNA host), which
+        // is what ureq 2 dialled; http::Uri alone refuses a non-ASCII path.
+        let parsed = url::Url::parse(url).map_err(|err| transport(&err))?;
+        let mut req = ureq::http::Request::builder().method(method).uri(parsed.as_str());
         for (name, value) in headers {
-            req = req.set(name, value);
+            req = req.header(*name, value.as_str());
         }
-        let result = match body {
-            Some(Body::Json(value)) => req.set("Content-Type", "application/json").send_string(&value.to_string()),
-            Some(Body::Form(pairs)) => req.send_form(&pairs.iter().map(|(k, v)| (*k, v.as_str())).collect::<Vec<_>>()),
-            Some(Body::Xml(text)) => req.set("Content-Type", "application/xml").send_string(text),
-            None if method == "POST" => req.send_string(""),
-            None => req.call(),
+        // The bodies ureq 2's send_string / send_form / call sent.
+        let text = match body {
+            Some(Body::Json(value)) => {
+                req = req.header("Content-Type", "application/json");
+                Some(value.to_string())
+            }
+            Some(Body::Form(pairs)) => {
+                req = req.header("Content-Type", "application/x-www-form-urlencoded");
+                Some(url::form_urlencoded::Serializer::new(String::new()).extend_pairs(pairs.iter().map(|(k, v)| (*k, v.as_str()))).finish())
+            }
+            Some(Body::Xml(text)) => {
+                req = req.header("Content-Type", "application/xml");
+                Some(text.to_string())
+            }
+            None if method == "POST" => Some(String::new()),
+            None => None,
         };
-        let response = match result {
-            Ok(response) => response,
-            Err(ureq::Error::Status(_, response)) => response,
-            Err(ureq::Error::Transport(err)) => return Err(PepError::new("transport", format!("{url}: {err}"))),
+        let result = match text {
+            Some(text) => req.body(text).map(|request| self.agent.run(request)),
+            None => req.body(()).map(|request| self.agent.run(request)),
         };
-        let header = |name: &str| response.header(name).unwrap_or("").to_string();
+        let response = result.map_err(|err| transport(&err))?.map_err(|err| transport(&err))?;
+        let header = |name: &str| response.headers().get(name).and_then(|value| value.to_str().ok()).unwrap_or("").to_string();
         let mut answer = Answer {
-            status: response.status(),
+            status: response.status().as_u16(),
             content_type: header("content-type"),
             dpop_nonce: header("dpop-nonce"),
-            www_authenticate: response.all("www-authenticate").join(", "),
+            www_authenticate: response.headers().get_all("www-authenticate").iter().filter_map(|value| value.to_str().ok()).collect::<Vec<_>>().join(", "),
             etag: header("etag"),
             policy_revision: header("policy-revision"),
             retry_after: header("retry-after"),
@@ -94,10 +117,11 @@ impl Client {
         };
         let mut buf = Vec::new();
         response
+            .into_body()
             .into_reader()
             .take(MAX_BODY as u64 + 1)
             .read_to_end(&mut buf)
-            .map_err(|err| PepError::new("transport", format!("{url}: {err}")))?;
+            .map_err(|err| transport(&err))?;
         if buf.len() > MAX_BODY {
             return Err(PepError::new("transport", format!("{url} answered more than {MAX_BODY} bytes")));
         }
@@ -112,69 +136,93 @@ pub fn htu(url: &str) -> &str {
     &url[..end]
 }
 
-#[cfg(not(any(feature = "native-tls", feature = "rustls")))]
-compile_error!("iya-pep needs a TLS backend: the `native-tls` feature (the default) or `rustls`");
+#[cfg(not(any(feature = "rustls-native-roots", feature = "rustls", feature = "native-tls")))]
+compile_error!("iya-pep needs a TLS backend: the `rustls-native-roots` feature (the default), `rustls` or `native-tls`");
 
-/// Each PEM certificate in `ca`, as its own PEM block.
-#[cfg(all(feature = "native-tls", not(feature = "rustls")))]
-fn pem_blocks(ca: &str) -> Vec<String> {
-    ca.split("-----END CERTIFICATE-----")
-        .map(str::trim)
-        .filter(|block| block.contains("BEGIN CERTIFICATE"))
-        .map(|block| format!("{block}\n-----END CERTIFICATE-----\n"))
-        .fold(Vec::new(), |mut seen: Vec<String>, block| {
-            // OpenSSL refuses an anchor it already holds, so a file that
-            // repeats a certificate (easily done when chains are joined)
-            // would stop the connector being built. Each is added once.
-            if !seen.contains(&block) {
-                seen.push(block);
+type Certs = Vec<ureq::tls::Certificate<'static>>;
+
+/// The operating system's trusted certificates (rustls-native-certs: the
+/// store native-tls reads), loaded once per process.
+#[cfg(any(feature = "rustls-native-roots", feature = "native-tls"))]
+fn platform_roots() -> Arc<Certs> {
+    use std::sync::OnceLock;
+    static ROOTS: OnceLock<Arc<Certs>> = OnceLock::new();
+    ROOTS
+        .get_or_init(|| {
+            let found = rustls_native_certs::load_native_certs();
+            for error in &found.errors {
+                log::warn!("the operating system's trusted certificates could not all be read: {error}");
             }
-            seen
+            if found.certs.is_empty() {
+                log::warn!("the operating system's trust store holds no certificate: only tlsCa is trusted");
+            }
+            Arc::new(found.certs.iter().map(|der| ureq::tls::Certificate::from_der(der.as_ref()).to_owned()).collect())
         })
+        .clone()
 }
 
-#[cfg(all(feature = "native-tls", not(feature = "rustls")))]
-fn tls(builder: ureq::AgentBuilder, ca: &str) -> Result<ureq::AgentBuilder, PepError> {
-    let mut tls = native_tls::TlsConnector::builder();
-    if !ca.trim().is_empty() {
-        let blocks = pem_blocks(ca);
-        if blocks.is_empty() {
-            return Err(PepError::new("config", "tlsCa holds no PEM certificate"));
-        }
-        for one in blocks {
-            let cert = native_tls::Certificate::from_pem(one.as_bytes()).map_err(|_| PepError::new("config", "tlsCa is not a PEM trust anchor"))?;
-            tls.add_root_certificate(cert);
+/// Each certificate in `ca`, checked here so that text which is not a trust
+/// anchor is refused before anything is dialled (ureq builds its connector
+/// at the first connection). A certificate repeated in the file is taken
+/// once.
+fn configured_roots(ca: &str) -> Result<Certs, PepError> {
+    use ureq::tls::PemItem;
+    let refused = || PepError::new("config", "tlsCa is not a PEM trust anchor");
+    let mut out: Certs = Vec::new();
+    for item in ureq::tls::parse_pem(ca.as_bytes()) {
+        let PemItem::Certificate(cert) = item.map_err(|_| refused())? else { continue };
+        check_anchor(cert.der()).map_err(|_| refused())?;
+        if !out.iter().any(|seen| seen.der() == cert.der()) {
+            out.push(cert.to_owned());
         }
     }
-    let connector = tls.build().map_err(|err| PepError::new("config", format!("tlsCa: {err}")))?;
-    Ok(builder.tls_connector(Arc::new(connector)))
+    if out.is_empty() {
+        return Err(PepError::new("config", "tlsCa holds no PEM certificate"));
+    }
+    Ok(out)
 }
 
-#[cfg(feature = "rustls")]
-fn tls(builder: ureq::AgentBuilder, ca: &str) -> Result<ureq::AgentBuilder, PepError> {
-    use rustls_pki_types::pem::PemObject;
-    use rustls_pki_types::CertificateDer;
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+#[cfg(any(feature = "rustls-native-roots", feature = "rustls"))]
+fn check_anchor(der: &[u8]) -> Result<(), ()> {
+    let mut store = rustls::RootCertStore::empty();
+    store.add(rustls::pki_types::CertificateDer::from(der.to_vec())).map_err(|_| ())
+}
+
+#[cfg(not(any(feature = "rustls-native-roots", feature = "rustls")))]
+fn check_anchor(der: &[u8]) -> Result<(), ()> {
+    native_tls::Certificate::from_der(der).map(|_| ()).map_err(|_| ())
+}
+
+/// rustls on this crate's aws-lc-rs provider (`tlsprovider.rs`): TLS 1.2 or
+/// 1.3, X25519MLKEM768 offered first.
+#[cfg(any(feature = "rustls-native-roots", feature = "rustls"))]
+fn tls(ca: &str) -> Result<ureq::tls::TlsConfig, PepError> {
+    let mut roots: Certs = Vec::new();
+    #[cfg(feature = "rustls-native-roots")]
+    roots.extend(platform_roots().iter().cloned());
+    #[cfg(feature = "rustls")]
+    roots.extend(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().map(|der| ureq::tls::Certificate::from_der(der.as_ref()).to_owned()));
     if !ca.trim().is_empty() {
-        let mut found = false;
-        for cert in CertificateDer::pem_slice_iter(ca.as_bytes()) {
-            let cert = cert.map_err(|_| PepError::new("config", "tlsCa is not a PEM trust anchor"))?;
-            roots.add(cert).map_err(|err| PepError::new("config", format!("tlsCa: {err}")))?;
-            found = true;
-        }
-        if !found {
-            return Err(PepError::new("config", "tlsCa holds no PEM certificate"));
-        }
+        roots.extend(configured_roots(ca)?);
     }
-    // aws-lc-rs rather than ring: ring's provider is deprecated (rustls
-    // 0.23.48) for offering no post-quantum key exchange; this one offers
-    // X25519MLKEM768 first and the classical groups after it.
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|err| PepError::new("config", format!("TLS: {err}")))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Ok(builder.tls_config(Arc::new(config)))
+    Ok(ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::Rustls)
+        .unversioned_rustls_crypto_provider(crate::tlsprovider::provider())
+        .root_certs(ureq::tls::RootCerts::Specific(Arc::new(roots)))
+        .build())
+}
+
+/// native-tls (OpenSSL on Linux), opt-in: the platform's own roots, and with
+/// `tlsCa` the operating system's store read by rustls-native-certs plus
+/// those certificates (ureq 3 cannot add to native-tls's built-in roots).
+#[cfg(not(any(feature = "rustls-native-roots", feature = "rustls")))]
+fn tls(ca: &str) -> Result<ureq::tls::TlsConfig, PepError> {
+    let roots = if ca.trim().is_empty() {
+        ureq::tls::RootCerts::PlatformVerifier
+    } else {
+        let mut roots = platform_roots().as_ref().clone();
+        roots.extend(configured_roots(ca)?);
+        ureq::tls::RootCerts::Specific(Arc::new(roots))
+    };
+    Ok(ureq::tls::TlsConfig::builder().provider(ureq::tls::TlsProvider::NativeTls).root_certs(roots).build())
 }

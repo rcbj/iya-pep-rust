@@ -38,6 +38,8 @@ pub mod local;
 pub mod pep;
 mod permit_cache;
 pub mod records;
+#[cfg(any(feature = "rustls-native-roots", feature = "rustls"))]
+mod tlsprovider;
 
 pub use config::{Mode, PepConfig};
 pub use decision::{Access, Decision, Obligation, Subject};
