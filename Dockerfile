@@ -13,6 +13,7 @@ RUN rustup component add clippy \
  && cargo clippy --all-targets -- -D warnings \
  && cargo clippy --no-default-features --features rustls --all-targets -- -D warnings \
  && cargo clippy --no-default-features --features native-tls --all-targets -- -D warnings \
+ && cargo clippy --no-default-features --features rustls,native-tls --all-targets -- -D warnings \
  && cargo build --lib \
  && cargo tree -e normal --prefix none | (! grep -E "^(openssl|openssl-sys|native-tls|ring) v") \
  && cargo tree --features local -e normal --prefix none | (! grep -E "^(openssl|openssl-sys|native-tls|ring) v") \

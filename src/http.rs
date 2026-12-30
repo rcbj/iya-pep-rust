@@ -143,7 +143,7 @@ type Certs = Vec<ureq::tls::Certificate<'static>>;
 
 /// The operating system's trusted certificates (rustls-native-certs: the
 /// store native-tls reads), loaded once per process.
-#[cfg(any(feature = "rustls-native-roots", feature = "native-tls"))]
+#[cfg(any(feature = "rustls-native-roots", all(feature = "native-tls", not(feature = "rustls"))))]
 fn platform_roots() -> Arc<Certs> {
     use std::sync::OnceLock;
     static ROOTS: OnceLock<Arc<Certs>> = OnceLock::new();
@@ -193,6 +193,43 @@ fn check_anchor(der: &[u8]) -> Result<(), ()> {
     native_tls::Certificate::from_der(der).map(|_| ()).map_err(|_| ())
 }
 
+/// webpki's roots (Mozilla's), as the certificates ureq 3 takes, without
+/// every root Mozilla trusts only within name constraints.
+///
+/// ureq 3 builds its rustls root store from certificates and offers no door
+/// for a `TrustAnchor`, and a certificate in webpki-root-certs carries none
+/// of the name constraints webpki-roots attaches to its anchor (TUBITAK's
+/// root, for one, is trusted for `.tr` names only). Taken as it is, such a
+/// root would become an unconstrained anchor. So every certificate whose
+/// subject and key match a constrained webpki-roots anchor is left out:
+/// that root is not trusted at all, which is stricter than webpki-roots and
+/// never wider. The constraints are read from webpki-roots' own data, so a
+/// root constrained in a later release is left out too.
+#[cfg(feature = "rustls")]
+fn webpki_roots() -> Arc<Certs> {
+    use std::sync::OnceLock;
+    static ROOTS: OnceLock<Arc<Certs>> = OnceLock::new();
+    ROOTS
+        .get_or_init(|| {
+            let constrained: Vec<(&[u8], &[u8])> = webpki_roots::TLS_SERVER_ROOTS
+                .iter()
+                .filter(|anchor| anchor.name_constraints.is_some())
+                .map(|anchor| (anchor.subject.as_ref(), anchor.subject_public_key_info.as_ref()))
+                .collect();
+            let kept = webpki_root_certs::TLS_SERVER_ROOT_CERTS
+                .iter()
+                .filter(|der| match webpki::anchor_from_trusted_cert(der) {
+                    Ok(anchor) => !constrained.contains(&(anchor.subject.as_ref(), anchor.subject_public_key_info.as_ref())),
+                    // A root that cannot be read as an anchor is no anchor.
+                    Err(_) => false,
+                })
+                .map(|der| ureq::tls::Certificate::from_der(der.as_ref()).to_owned())
+                .collect();
+            Arc::new(kept)
+        })
+        .clone()
+}
+
 /// rustls on this crate's aws-lc-rs provider (`tlsprovider.rs`): TLS 1.2 or
 /// 1.3, X25519MLKEM768 offered first.
 #[cfg(any(feature = "rustls-native-roots", feature = "rustls"))]
@@ -201,7 +238,7 @@ fn tls(ca: &str) -> Result<ureq::tls::TlsConfig, PepError> {
     #[cfg(feature = "rustls-native-roots")]
     roots.extend(platform_roots().iter().cloned());
     #[cfg(feature = "rustls")]
-    roots.extend(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().map(|der| ureq::tls::Certificate::from_der(der.as_ref()).to_owned()));
+    roots.extend(webpki_roots().iter().cloned());
     if !ca.trim().is_empty() {
         roots.extend(configured_roots(ca)?);
     }
@@ -225,4 +262,48 @@ fn tls(ca: &str) -> Result<ureq::tls::TlsConfig, PepError> {
         ureq::tls::RootCerts::Specific(Arc::new(roots))
     };
     Ok(ureq::tls::TlsConfig::builder().provider(ureq::tls::TlsProvider::NativeTls).root_certs(roots).build())
+}
+
+#[cfg(all(test, feature = "rustls"))]
+mod tests {
+    use super::webpki_roots;
+
+    /// The subject and key of each webpki root this crate trusts.
+    fn trusted() -> Vec<(Vec<u8>, Vec<u8>)> {
+        webpki_roots()
+            .iter()
+            .map(|cert| {
+                let der = rustls::pki_types::CertificateDer::from(cert.der().to_vec());
+                let anchor = webpki::anchor_from_trusted_cert(&der).expect("an anchor");
+                (anchor.subject.as_ref().to_vec(), anchor.subject_public_key_info.as_ref().to_vec())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_name_constrained_webpki_root_is_not_trusted_unconstrained() {
+        let constrained: Vec<_> = webpki_roots::TLS_SERVER_ROOTS.iter().filter(|anchor| anchor.name_constraints.is_some()).collect();
+        assert!(!constrained.is_empty(), "webpki-roots holds a name-constrained root (TUBITAK's, for .tr)");
+        let trusted = trusted();
+        let shipped: Vec<_> = webpki_root_certs::TLS_SERVER_ROOT_CERTS
+            .iter()
+            .filter_map(|der| webpki::anchor_from_trusted_cert(der).ok())
+            .map(|anchor| (anchor.subject.as_ref().to_vec(), anchor.subject_public_key_info.as_ref().to_vec()))
+            .collect();
+        for anchor in &constrained {
+            let key = (anchor.subject.as_ref().to_vec(), anchor.subject_public_key_info.as_ref().to_vec());
+            // It is in webpki-root-certs, with no constraint, so it was left out rather than never there.
+            assert!(shipped.contains(&key), "webpki-root-certs ships the constrained root as a plain certificate");
+            assert!(!trusted.contains(&key), "a constrained root is trusted without its constraints");
+        }
+    }
+
+    #[test]
+    fn every_unconstrained_webpki_root_is_still_trusted() {
+        let trusted = trusted();
+        for anchor in webpki_roots::TLS_SERVER_ROOTS.iter().filter(|anchor| anchor.name_constraints.is_none()) {
+            let key = (anchor.subject.as_ref().to_vec(), anchor.subject_public_key_info.as_ref().to_vec());
+            assert!(trusted.contains(&key), "an unconstrained webpki root is missing");
+        }
+    }
 }

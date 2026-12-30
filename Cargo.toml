@@ -2,6 +2,9 @@
 name = "iya-pep"
 version = "0.2.0"
 edition = "2021"
+# The highest rust-version of a dependency (sha2 0.11 and the icu crates
+# under url); ureq 3.6 alone needs 1.85.
+rust-version = "1.88"
 license = "MIT"
 authors = ["rcbjBlueMars <9321971+rcbjBlueMars@users.noreply.github.com>"]
 description = "The iya-sts remote PEP, embedded in an application: a lightweight XACML engine, the control plane and the AuthZEN client"
@@ -39,8 +42,12 @@ rustls = { version = "0.23.49", optional = true, default-features = false, featu
 # The operating system's trust store, for `rustls-native-roots` (the
 # default) and for `native-tls` with `tlsCa`.
 rustls-native-certs = { version = "0.8", optional = true }
-# webpki's roots as certificates, for `rustls`.
+# webpki's roots, for `rustls`: the certificates ureq 3 takes
+# (webpki-root-certs), less every root webpki-roots trusts only within name
+# constraints, found by matching anchors (rustls-webpki, already rustls's).
 webpki-root-certs = { version = "1.0", optional = true }
+webpki-roots = { version = "1.0", optional = true }
+webpki = { package = "rustls-webpki", version = "0.103", optional = true, default-features = false, features = ["std"] }
 
 [features]
 # The TLS backend. `tlsCa` is added to its roots in every case.
@@ -49,12 +56,13 @@ webpki-root-certs = { version = "1.0", optional = true }
 #   operating system's store, as `native-tls` did when it was the default.
 #   No OpenSSL, native-tls or ring.
 # - `rustls`: the same rustls, trusting webpki's roots (Mozilla's), for a
-#   host with no trust store. With `rustls-native-roots` as well, both sets.
+#   host with no trust store, less any root trusted only within name
+#   constraints, which ureq 3 cannot carry. With `rustls-native-roots` as well, both sets.
 # - `native-tls` (OpenSSL on Linux): the platform's TLS, opt-in, with
 #   `default-features = false`. With a rustls feature on too, rustls is used.
 default = ["rustls-native-roots"]
 rustls-native-roots = ["dep:rustls", "dep:rustls-native-certs", "ureq/rustls-no-provider"]
-rustls = ["dep:rustls", "dep:webpki-root-certs", "ureq/rustls-no-provider"]
+rustls = ["dep:rustls", "dep:webpki-root-certs", "dep:webpki-roots", "dep:webpki", "ureq/rustls-no-provider"]
 native-tls = ["dep:native-tls", "dep:rustls-native-certs", "ureq/native-tls-no-default"]
 # The local PDP: the XACML engine and the policy pull. Without it, only
 # `central` mode (AuthZEN at the service) is compiled.
