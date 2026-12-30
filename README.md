@@ -111,7 +111,7 @@ It verifies no signature itself. The service answers it over TLS, whose server c
 - **`tokio`:** `start_async`, `decide_async` and `stop_async`. These are `spawn_blocking` around the same calls, as in `oidc-caep-risc`.
 - **TLS, one of:**
   - **`rustls-native-roots`** (the default): rustls on the aws-lc-rs provider, offering the hybrid post-quantum group X25519MLKEM768 first, then X25519, P-256 and P-384, and trusting the operating system's store. No OpenSSL, native-tls or ring. Building aws-lc-rs needs a C compiler, and cmake on some platforms.
-  - **`rustls`**: the same, trusting webpki's roots (Mozilla's) instead, for a host with no trust store. A root Mozilla trusts only within name constraints is left out, because ureq 3 cannot carry the constraints. With `rustls-native-roots` as well, both sets are trusted.
+  - **`rustls`**: the same, trusting webpki's roots (Mozilla's) instead, for a host with no trust store. Only the roots webpki-roots trusts without name constraints are kept, because ureq 3 cannot carry the constraints. With `rustls-native-roots` as well, both sets are trusted.
   - **`native-tls`** (OpenSSL on Linux), opt-in with `default-features = false`. With a rustls feature on too, rustls is used.
 
   `tlsCa` is added to the roots in every case.

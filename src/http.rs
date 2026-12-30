@@ -193,33 +193,35 @@ fn check_anchor(der: &[u8]) -> Result<(), ()> {
     native_tls::Certificate::from_der(der).map(|_| ()).map_err(|_| ())
 }
 
-/// webpki's roots (Mozilla's), as the certificates ureq 3 takes, without
-/// every root Mozilla trusts only within name constraints.
+/// webpki's roots (Mozilla's), as the certificates ureq 3 takes: only those
+/// webpki-roots trusts without name constraints.
 ///
 /// ureq 3 builds its rustls root store from certificates and offers no door
 /// for a `TrustAnchor`, and a certificate in webpki-root-certs carries none
 /// of the name constraints webpki-roots attaches to its anchor (TUBITAK's
 /// root, for one, is trusted for `.tr` names only). Taken as it is, such a
-/// root would become an unconstrained anchor. So every certificate whose
-/// subject and key match a constrained webpki-roots anchor is left out:
-/// that root is not trusted at all, which is stricter than webpki-roots and
-/// never wider. The constraints are read from webpki-roots' own data, so a
-/// root constrained in a later release is left out too.
+/// root would become an unconstrained anchor. So a certificate is kept only
+/// when its subject and key match an UNCONSTRAINED webpki-roots anchor: a
+/// constrained root is not trusted at all, which is stricter than
+/// webpki-roots and never wider. It is an allow-list because the two crates
+/// are separate dependencies and a lockfile can hold different 1.0.x
+/// releases of them: a root that a newer webpki-root-certs ships and the
+/// older webpki-roots does not list, constrained or not, is left out.
 #[cfg(feature = "rustls")]
 fn webpki_roots() -> Arc<Certs> {
     use std::sync::OnceLock;
     static ROOTS: OnceLock<Arc<Certs>> = OnceLock::new();
     ROOTS
         .get_or_init(|| {
-            let constrained: Vec<(&[u8], &[u8])> = webpki_roots::TLS_SERVER_ROOTS
+            let unconstrained: Vec<(&[u8], &[u8])> = webpki_roots::TLS_SERVER_ROOTS
                 .iter()
-                .filter(|anchor| anchor.name_constraints.is_some())
+                .filter(|anchor| anchor.name_constraints.is_none())
                 .map(|anchor| (anchor.subject.as_ref(), anchor.subject_public_key_info.as_ref()))
                 .collect();
             let kept = webpki_root_certs::TLS_SERVER_ROOT_CERTS
                 .iter()
                 .filter(|der| match webpki::anchor_from_trusted_cert(der) {
-                    Ok(anchor) => !constrained.contains(&(anchor.subject.as_ref(), anchor.subject_public_key_info.as_ref())),
+                    Ok(anchor) => unconstrained.contains(&(anchor.subject.as_ref(), anchor.subject_public_key_info.as_ref())),
                     // A root that cannot be read as an anchor is no anchor.
                     Err(_) => false,
                 })
@@ -283,7 +285,14 @@ mod tests {
     #[test]
     fn a_name_constrained_webpki_root_is_not_trusted_unconstrained() {
         let constrained: Vec<_> = webpki_roots::TLS_SERVER_ROOTS.iter().filter(|anchor| anchor.name_constraints.is_some()).collect();
-        assert!(!constrained.is_empty(), "webpki-roots holds a name-constrained root (TUBITAK's, for .tr)");
+        // A tripwire: TUBITAK's root (.tr only) is today the one constrained
+        // root. If Mozilla drops it or lifts its constraint, this fails, and
+        // the test needs another way to show a constrained root is left out
+        // (a hand-built anchor, say).
+        assert!(
+            !constrained.is_empty(),
+            "webpki-roots no longer holds a name-constrained root: Mozilla dropped or unconstrained TUBITAK's (.tr), so this test needs another way to check that a constrained root is not trusted unconstrained"
+        );
         let trusted = trusted();
         let shipped: Vec<_> = webpki_root_certs::TLS_SERVER_ROOT_CERTS
             .iter()
@@ -295,6 +304,18 @@ mod tests {
             // It is in webpki-root-certs, with no constraint, so it was left out rather than never there.
             assert!(shipped.contains(&key), "webpki-root-certs ships the constrained root as a plain certificate");
             assert!(!trusted.contains(&key), "a constrained root is trusted without its constraints");
+        }
+    }
+
+    #[test]
+    fn only_roots_webpki_roots_trusts_unconstrained_are_kept() {
+        let unconstrained: Vec<_> = webpki_roots::TLS_SERVER_ROOTS
+            .iter()
+            .filter(|anchor| anchor.name_constraints.is_none())
+            .map(|anchor| (anchor.subject.as_ref().to_vec(), anchor.subject_public_key_info.as_ref().to_vec()))
+            .collect();
+        for key in trusted() {
+            assert!(unconstrained.contains(&key), "a root webpki-roots does not trust unconstrained is kept");
         }
     }
 
